@@ -1,4 +1,5 @@
 from fastapi import FastAPI, HTTPException
+from fastapi.responses import FileResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 import httpx
@@ -255,8 +256,11 @@ async def analyze_sentiment(request: TextRequest):
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
-# Health check endpoint
 @app.get("/")
+def serve_webpage():
+    return FileResponse("index.html")
+
+@app.get("/health")
 def read_root():
     mode = "Quantized ONNX" if USE_QUANTIZED_MODEL else "Standard PyTorch"
-    return {"status": "Model API is running", "mode": mode}
+    return {"status": "Model API is running", "mode": mode, "model_path": MODEL_PATH}
