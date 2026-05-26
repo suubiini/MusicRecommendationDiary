@@ -1,0 +1,90 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>AI Diary Music Recommender</title>
+    <style>
+        body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #f4f4f9; padding: 2rem; max-width: 600px; margin: 0 auto; }
+        textarea { width: 100%; height: 120px; padding: 10px; border-radius: 8px; border: 1px solid #ccc; margin-bottom: 15px; font-size: 16px; box-sizing: border-box; }
+        .intent-section { margin-bottom: 20px; background: white; padding: 15px; border-radius: 8px; box-shadow: 0 2px 5px rgba(0,0,0,0.05); }
+        button { background: #1db954; color: white; border: none; padding: 12px 20px; font-size: 16px; border-radius: 20px; cursor: pointer; width: 100%; font-weight: bold; }
+        button:hover { background: #1aa34a; }
+        #results { margin-top: 30px; display: none; }
+        .track { background: white; padding: 15px; margin-bottom: 10px; border-radius: 8px; box-shadow: 0 2px 5px rgba(0,0,0,0.05); }
+        .track a { color: #1db954; text-decoration: none; font-weight: bold; }
+        .loading { text-align: center; display: none; font-style: italic; color: #666; margin-top: 15px; }
+    </style>
+</head>
+<body>
+
+    <h2>Write your diary entry 📝</h2>
+    <textarea id="diaryText" placeholder="How was your day? (e.g. 오늘 정말 최악이었어. 너무 화가 나!)"></textarea>
+
+    <div class="intent-section">
+        <p><strong>How do you want to use the music?</strong></p>
+        <label>
+            <input type="radio" name="intent" value="match" checked>
+            Dive into this feeling (Match Mood)
+        </label><br><br>
+        <label>
+            <input type="radio" name="intent" value="shift">
+            Change my energy (Shift Mood)
+        </label>
+    </div>
+
+    <button onclick="getRecommendation()">Get Music</button>
+    <div id="loading" class="loading">Analyzing your emotions and finding music...</div>
+
+    <div id="results">
+        <h3 id="emotionResult"></h3>
+        <div id="trackList"></div>
+    </div>
+
+    <script>
+        async function getRecommendation() {
+            const text = document.getElementById('diaryText').value;
+            const intent = document.querySelector('input[name="intent"]:checked').value;
+
+            if (!text) { alert("Please write something first!"); return; }
+
+            document.getElementById('loading').style.display = 'block';
+            document.getElementById('results').style.display = 'none';
+
+            try {
+                const response = await fetch('http://127.0.0.1:8000/recommend', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ text: text, intent: intent })
+                });
+
+                const data = await response.json();
+
+                document.getElementById('loading').style.display = 'none';
+                document.getElementById('results').style.display = 'block';
+
+                // Show Emotion
+                document.getElementById('emotionResult').innerText =
+                    `Detected Emotion: ${data.emotion} (${(data.confidence * 100).toFixed(1)}%)`;
+
+                // Show Tracks
+                const trackList = document.getElementById('trackList');
+                trackList.innerHTML = "";
+                data.tracks.forEach(track => {
+                    trackList.innerHTML += `
+                        <div class="track">
+                            <a href="${track.url}" target="_blank">${track.title}</a><br>
+                            <small>by ${track.artist}</small>
+                        </div>
+                    `;
+                });
+
+            } catch (error) {
+                document.getElementById('loading').style.display = 'none';
+                alert("Error connecting to server. Is FastAPI running?");
+                console.error(error);
+            }
+        }
+    </script>
+</body>
+</html>
