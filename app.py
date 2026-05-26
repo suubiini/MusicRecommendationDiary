@@ -1,21 +1,33 @@
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
-from transformers import AutoTokenizer, AutoModelForSequenceClassification
-import torch
-import torch.nn.functional as F
 import httpx
 import random
 import os
 from dotenv import load_dotenv
 
+USE_QUANTIZED_MODEL = True
+
 load_dotenv()
 
-MODEL_PATH = "./model"
 LASTFM_API_KEY = os.getenv("LASTFM_API_KEY")
-
 if not LASTFM_API_KEY:
     raise ValueError("Missing LASTFM_API_KEY! Please check your .env file.")
+TOKENIZER_PATH = "./tokenizer"
+
+import torch
+import torch.nn.functional as F
+from transformers import AutoTokenizer
+
+if USE_QUANTIZED_MODEL:
+    from optimum.onnxruntime import ORTModelForSequenceClassification
+    MODEL_PATH = "models/onnx_model_int8"
+    print("Using Quantized Model")
+
+else:
+    from transformers import AutoModelForSequenceClassification
+    MODEL_PATH = "./models/fp32"
+    print("Using UnQuantized Model")
 
 # 1. Define Data Structures
 class DiaryRequest(BaseModel):
@@ -32,6 +44,14 @@ class RecommendationResponse(BaseModel):
     confidence: float
     intent: str
     tracks: list[Track]
+
+class TextRequest(BaseModel):
+    text: str
+
+class SentimentResponse(BaseModel):
+    label: str
+    confidence: float
+    all_scores: dict
 
 # 2. Emotion to Last.fm Tag Dictionary
 # Based on AI Hub 6-class Korean Emotion Corpus mapping
@@ -68,13 +88,14 @@ EMOTION_TAG_MAP = {
     }
 }
 
-class TextRequest(BaseModel):
-    text: str
-
-class SentimentResponse(BaseModel):
-    label: str
-    confidence: float
-    all_scores: dict
+CUSTOM_LABELS = {
+    "LABEL_0": "Anger",
+    "LABEL_1": "Sadness",
+    "LABEL_2": "Anxiety",
+    "LABEL_3": "Hurt",
+    "LABEL_4": "Embarrassment",
+    "LABEL_5": "Joy"
+}
 
 # 2. Initialize FastAPI app
 app = FastAPI(title="ELECTRA Sentiment Analysis API")
@@ -91,20 +112,24 @@ app.add_middleware(
 # Check if GPU is available, otherwise use CPU
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 try:
-    print(f"Loading model from {MODEL_PATH} onto {device}...")
-    tokenizer = AutoTokenizer.from_pretrained(MODEL_PATH)
-    model = AutoModelForSequenceClassification.from_pretrained(MODEL_PATH)
-    model.to(device)
-    model.eval() # Set model to evaluation mode
+    print(f"Loading tokenizer from {MODEL_PATH}...")
+    tokenizer = AutoTokenizer.from_pretrained(TOKENIZER_PATH)
+    print(f"Loading model from {MODEL_PATH}...")
+    if USE_QUANTIZED_MODEL:
+        model = ORTModelForSequenceClassification.from_pretrained(MODEL_PATH)
+    else:
+        model = AutoModelForSequenceClassification.from_pretrained(MODEL_PATH)
+        model.to(device)
+        model.eval()  # Set model to evaluation mode
     print("Model loaded successfully!")
 except Exception as e:
     print(f"Error loading model: {e}")
+    raise RuntimeError(f"Could not load model.") from e
 
 
 # Helper Function: Fetch tracks from Last.fm
 async def fetch_lastfm_tracks(tag: str, limit: int = 5):
     url = "https://ws.audioscrobbler.com/2.0/"
-
     params = {
         "method": "tag.gettoptracks",
         "tag": tag,
@@ -112,9 +137,7 @@ async def fetch_lastfm_tracks(tag: str, limit: int = 5):
         "format": "json",
         "limit": limit
     }
-    headers = {
-        "User-Agent": "DiaryMusicRecommender/1.0"
-    }
+    headers = {"User-Agent": "DiaryMusicRecommender/1.0"}
     async with httpx.AsyncClient(timeout=10.0) as client:
         try:
             response = await client.get(url, params=params, headers=headers)
@@ -136,15 +159,6 @@ async def fetch_lastfm_tracks(tag: str, limit: int = 5):
             print(f"Network error connecting to Last.fm: {e}")
             return []  # Return empty list if connection drops
 
-CUSTOM_LABELS = {
-    "LABEL_0": "Anger",
-    "LABEL_1": "Sadness",
-    "LABEL_2": "LABEL_2",
-    "LABEL_3": "LABEL_3",
-    "LABEL_4": "Embarrassment",
-    "LABEL_5": "Joy"
-}
-
 
 # 4. Main Endpoint
 @app.post("/recommend", response_model=RecommendationResponse)
@@ -153,7 +167,17 @@ async def recommend_music(request: DiaryRequest):
         raise HTTPException(status_code=400, detail="Diary entry cannot be empty.")
 
     # --- STEP 1: Sentiment Analysis ---
-    inputs = tokenizer(request.text, return_tensors="pt", truncation=True, max_length=512, padding=True).to(device)
+    inputs = tokenizer(
+        request.text,
+        return_tensors="pt",
+        truncation=True,
+        max_length=512,
+        padding=True
+    )
+
+    if not USE_QUANTIZED_MODEL:
+        inputs = inputs.to(device)
+
     with torch.no_grad():
         outputs = model(**inputs)
 
@@ -194,7 +218,10 @@ async def analyze_sentiment(request: TextRequest):
             truncation=True, 
             max_length=512,
             padding=True
-        ).to(device)
+        )
+
+        if not USE_QUANTIZED_MODEL:
+            inputs = inputs.to(device)
 
         # 2. Pass the tokens through the ELECTRA model
         with torch.no_grad():
@@ -231,4 +258,5 @@ async def analyze_sentiment(request: TextRequest):
 # Health check endpoint
 @app.get("/")
 def read_root():
-    return {"status": "Model API is running"}
+    mode = "Quantized ONNX" if USE_QUANTIZED_MODEL else "Standard PyTorch"
+    return {"status": "Model API is running", "mode": mode}
