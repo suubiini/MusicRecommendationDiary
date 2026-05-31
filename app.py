@@ -220,6 +220,27 @@ async def fetch_lastfm_artist_tracks(artist: str, limit: int = 50):
             print(f"Error fetching Last.fm artist tracks: {e}")
     return []
 
+async def fetch_lastfm_similar_tracks(artist: str, track: str, limit: int = 50):
+    print(f"🔍 [DEBUG] Searching Last.fm for tracks similar to: '{artist} - {track}' (limit={limit})")
+    url = "https://ws.audioscrobbler.com/2.0/"
+    params = {
+        "method": "track.getsimilar",
+        "artist": artist,
+        "track": track,
+        "api_key": LASTFM_API_KEY,
+        "format": "json",
+        "limit": limit
+    }
+    async with httpx.AsyncClient() as client:
+        try:
+            res = await client.get(url, params=params)
+            if res.status_code == 200:
+                data = res.json()
+                return data.get("similartracks", {}).get("track", [])
+        except Exception as e:
+            print(f"Error fetching Last.fm similar tracks: {e}")
+    return []
+
 @app.on_event("startup")
 async def startup_event():
     global TOP_TAGS_CACHE
@@ -384,9 +405,31 @@ async def recommend_music(request: DiaryRequest, db: Session = Depends(get_db)):
                     if len(tracks) >= 5:
                         break
 
-    # 4. FALLBACK LOGIC: If we tried all tags and still don't have 5 tracks
+    # 4. SIMILAR TRACKS LOGIC
+    # If we found at least 1 track from intersections (or fav injection), use it as a seed to find similar tracks!
+    if 0 < len(tracks) < 5:
+        print(f"🔍 [DEBUG] Found {len(tracks)} tracks. Using them as seeds to find similar tracks.")
+        similar_pool = []
+        for seed_track in tracks:
+            similar_pool.extend(await fetch_lastfm_similar_tracks(seed_track.artist, seed_track.title, limit=20))
+            
+        if similar_pool:
+            random.shuffle(similar_pool)
+            for t in similar_pool:
+                existing_urls = [existing.url for existing in tracks]
+                if t.get("url") and t["url"] not in existing_urls:
+                    artist_name = t["artist"]["name"] if isinstance(t.get("artist"), dict) else t.get("artist", "Unknown")
+                    tracks.append(Track(
+                        title=t["name"], 
+                        artist=artist_name, 
+                        url=t["url"]
+                    ))
+                if len(tracks) >= 5:
+                    break
+
+    # 5. FALLBACK LOGIC: If we tried all tags and similar tracks and still don't have 5 tracks
     if len(tracks) < 5:
-        print(f"⚠️ [DEBUG] Could only find {len(tracks)} default tag matches. Falling back to fav artists/genres/default tags.")
+        print(f"⚠️ [DEBUG] Still only have {len(tracks)} tracks. Falling back to fav artists/genres/default tags.")
         fallback_pool = []
         
         if fav_artists:

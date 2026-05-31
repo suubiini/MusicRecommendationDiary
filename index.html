@@ -247,10 +247,17 @@
                 const trackList = document.getElementById('trackList');
                 trackList.innerHTML = "";
                 data.tracks.forEach(track => {
+                    const escTitle = track.title.replace(/'/g, "\\'");
+                    const escArtist = track.artist.replace(/'/g, "\\'");
+                    const escUrl = track.url.replace(/'/g, "\\'");
+                    
                     trackList.innerHTML += `
-                        <div class="track">
-                            <a href="${track.url}" target="_blank">${track.title}</a><br>
-                            <small>🎤 ${track.artist}</small>
+                        <div class="track" style="display: flex; justify-content: space-between; align-items: center;">
+                            <div>
+                                <a href="${track.url}" target="_blank">${track.title}</a><br>
+                                <small>🎤 ${track.artist}</small>
+                            </div>
+                            <button onclick="likeTrack('${escTitle}', '${escArtist}', '${escUrl}', '${data.emotion}')" style="width: auto; margin-top: 0; padding: 8px 12px; background: #eee; color: #333; font-size: 1.2rem; border-radius: 50%;" title="Like this track">👍</button>
                         </div>
                     `;
                 });
@@ -261,11 +268,31 @@
                 console.error(error);
             }
         }
-
         function resetDiary() {
             document.getElementById('diaryText').value = '';
             document.getElementById('resultsSection').classList.add('hidden');
             document.getElementById('diarySection').classList.remove('hidden');
+        }
+
+        async function likeTrack(title, artist, url, emotion) {
+            try {
+                await fetch('/api/users/history', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        user_id: currentUser,
+                        track_title: title,
+                        track_artist: artist,
+                        track_url: url,
+                        duration: 0,
+                        emotion_state: emotion,
+                        action: "liked"
+                    })
+                });
+                alert("👍 좋아한 곡으로 저장되었습니다!");
+            } catch(e) {
+                console.error("Failed to like track", e);
+            }
         }
     </script>
 </body>
