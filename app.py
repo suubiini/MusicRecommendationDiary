@@ -181,6 +181,7 @@ except Exception as e:
 
 
 async def fetch_lastfm_tracks(tag: str, limit: int = 50):
+    print(f"🔍 [DEBUG] Searching Last.fm top tracks for tag: '{tag}' (limit={limit})")
     url = "https://ws.audioscrobbler.com/2.0/"
     params = {
         "method": "tag.gettoptracks",
@@ -200,6 +201,7 @@ async def fetch_lastfm_tracks(tag: str, limit: int = 50):
     return []
 
 async def fetch_lastfm_artist_tracks(artist: str, limit: int = 50):
+    print(f"🔍 [DEBUG] Searching Last.fm top tracks for artist: '{artist}' (limit={limit})")
     url = "https://ws.audioscrobbler.com/2.0/"
     params = {
         "method": "artist.gettoptracks",
@@ -321,56 +323,89 @@ async def recommend_music(request: DiaryRequest, db: Session = Depends(get_db)):
     emotion_name = emotion_data["name"]
 
     intent_tags = emotion_data["match"] if request.intent == "match" else emotion_data["shift"]
-    chosen_tag = random.choice(intent_tags)
+    
+    # Shuffle tags to ensure variety
+    random.shuffle(intent_tags)
 
     tracks = []
+    
+    fav_artists = json.loads(user.favorite_artists_json) if user and user.favorite_artists_json else []
+    fav_genres = json.loads(user.favorite_genres_json) if user and user.favorite_genres_json else []
 
-    # 3. INTERSECTION LOGIC with Last.fm
-    if default_tags:
-        user_base_tag = random.choice(default_tags)
-        
-        base_tracks = await fetch_lastfm_tracks(user_base_tag, limit=100)
-        emotion_tracks = await fetch_lastfm_tracks(chosen_tag, limit=100)
-        
-        # Find intersection
-        base_urls = {t["url"] for t in base_tracks if "url" in t}
-        intersection = [t for t in emotion_tracks if t.get("url") in base_urls]
-        
-        if intersection:
-            random.shuffle(intersection)
-            for t in intersection:
-                existing_urls = [existing.url for existing in tracks]
-                if t["url"] not in existing_urls:
+    # 1. Randomly inject 1-2 favorite tracks into normal suggestions
+    if fav_artists or fav_genres:
+        fav_pool = []
+        if fav_artists:
+            artist = random.choice(fav_artists)
+            fav_pool.extend(await fetch_lastfm_artist_tracks(artist, limit=50))
+        if fav_genres:
+            genre = random.choice(fav_genres)
+            fav_pool.extend(await fetch_lastfm_tracks(genre, limit=50))
+            
+        if fav_pool:
+            random.shuffle(fav_pool)
+            num_to_inject = random.randint(1, 2)
+            for t in fav_pool[:num_to_inject]:
+                if t.get("url"):
+                    artist_name = t["artist"]["name"] if isinstance(t.get("artist"), dict) else t.get("artist", "Unknown")
                     tracks.append(Track(
                         title=t["name"], 
-                        artist=t["artist"]["name"], 
+                        artist=artist_name, 
                         url=t["url"]
                     ))
-                if len(tracks) >= 5:
-                    break
 
-    # 4. FALLBACK LOGIC: If intersection didn't find enough songs, fallback to fav artists/genres
-    if len(tracks) < 5:
-        print(f"⚠️ [DEBUG] Could only find {len(tracks)} default tag matches. Falling back to fav artists/genres.")
-        fallback_tracks = []
+    # 3. INTERSECTION LOGIC with Last.fm
+    base_tracks = []
+    if default_tags:
+        user_base_tag = random.choice(default_tags)
+        base_tracks = await fetch_lastfm_tracks(user_base_tag, limit=100)
+        base_urls = {t["url"] for t in base_tracks if "url" in t}
         
-        fav_artists = json.loads(user.favorite_artists_json) if user and user.favorite_artists_json else []
-        fav_genres = json.loads(user.favorite_genres_json) if user and user.favorite_genres_json else []
+        # Loop through ALL intent tags until we reach 5 tracks
+        for emotion_tag in intent_tags:
+            if len(tracks) >= 5:
+                break
+                
+            print(f"\n🔍 [DEBUG] Attempting to find intersection for tag '{user_base_tag}' AND emotion '{emotion_tag}'")
+            emotion_tracks = await fetch_lastfm_tracks(emotion_tag, limit=100)
+            
+            intersection = [t for t in emotion_tracks if t.get("url") in base_urls]
+            if intersection:
+                random.shuffle(intersection)
+                for t in intersection:
+                    existing_urls = [existing.url for existing in tracks]
+                    if t["url"] not in existing_urls:
+                        artist_name = t["artist"]["name"] if isinstance(t.get("artist"), dict) else t.get("artist", "Unknown")
+                        tracks.append(Track(
+                            title=t["name"], 
+                            artist=artist_name, 
+                            url=t["url"]
+                        ))
+                    if len(tracks) >= 5:
+                        break
+
+    # 4. FALLBACK LOGIC: If we tried all tags and still don't have 5 tracks
+    if len(tracks) < 5:
+        print(f"⚠️ [DEBUG] Could only find {len(tracks)} default tag matches. Falling back to fav artists/genres/default tags.")
+        fallback_pool = []
         
         if fav_artists:
             artist = random.choice(fav_artists)
-            fallback_tracks.extend(await fetch_lastfm_artist_tracks(artist, limit=50))
+            fallback_pool.extend(await fetch_lastfm_artist_tracks(artist, limit=50))
         if fav_genres:
             genre = random.choice(fav_genres)
-            fallback_tracks.extend(await fetch_lastfm_tracks(genre, limit=50))
+            fallback_pool.extend(await fetch_lastfm_tracks(genre, limit=50))
             
-        if not fallback_tracks:
-            # Absolute fallback if user has no fav artists or genres
-            fallback_tracks = await fetch_lastfm_tracks(chosen_tag, limit=50)
-        
-        if fallback_tracks:
-            random.shuffle(fallback_tracks)
-            for t in fallback_tracks:
+        # Prioritize default tag over feeling
+        if base_tracks:
+            fallback_pool.extend(base_tracks)
+        else:
+            # If user has no default tags at all, fallback to a random feeling
+            fallback_pool.extend(await fetch_lastfm_tracks(random.choice(intent_tags), limit=50))
+            
+        if fallback_pool:
+            random.shuffle(fallback_pool)
+            for t in fallback_pool:
                 existing_urls = [existing.url for existing in tracks]
                 if t.get("url") and t["url"] not in existing_urls:
                     artist_name = t["artist"]["name"] if isinstance(t.get("artist"), dict) else t.get("artist", "Unknown")
