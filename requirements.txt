@@ -6,3 +6,4 @@ uvicorn
 pydantic
 python-dotenv
 httpx
+sqlalchemy

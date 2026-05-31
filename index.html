@@ -1,89 +1,227 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="ko">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>AI Diary Music Recommender</title>
+    <title>AI 감성 일기 & 음악 추천</title>
     <style>
-        body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #f4f4f9; padding: 2rem; max-width: 600px; margin: 0 auto; }
-        textarea { width: 100%; height: 120px; padding: 10px; border-radius: 8px; border: 1px solid #ccc; margin-bottom: 15px; font-size: 16px; box-sizing: border-box; }
-        .intent-section { margin-bottom: 20px; background: white; padding: 15px; border-radius: 8px; box-shadow: 0 2px 5px rgba(0,0,0,0.05); }
-        button { background: #1db954; color: white; border: none; padding: 12px 20px; font-size: 16px; border-radius: 20px; cursor: pointer; width: 100%; font-weight: bold; }
+        body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #f4f4f9; padding: 2rem; max-width: 600px; margin: 0 auto; color: #333; }
+        .card { background: white; padding: 20px; border-radius: 12px; box-shadow: 0 4px 6px rgba(0,0,0,0.05); margin-bottom: 20px; }
+        h2 { margin-top: 0; font-size: 1.5rem; color: #111; }
+        label { font-weight: 600; display: block; margin-top: 15px; margin-bottom: 5px; font-size: 0.95rem;}
+        input[type="text"], textarea { width: 100%; padding: 10px; border-radius: 8px; border: 1px solid #ddd; font-size: 1rem; box-sizing: border-box; }
+        textarea { height: 120px; resize: vertical; }
+        .help-text { font-size: 0.8rem; color: #777; margin-bottom: 10px; display: block; }
+        button { background: #1db954; color: white; border: none; padding: 12px 20px; font-size: 1rem; border-radius: 20px; cursor: pointer; width: 100%; font-weight: bold; margin-top: 20px; transition: background 0.2s;}
         button:hover { background: #1aa34a; }
-        #results { margin-top: 30px; display: none; }
-        .track { background: white; padding: 15px; margin-bottom: 10px; border-radius: 8px; box-shadow: 0 2px 5px rgba(0,0,0,0.05); }
-        .track a { color: #1db954; text-decoration: none; font-weight: bold; }
-        .loading { text-align: center; display: none; font-style: italic; color: #666; margin-top: 15px; }
+
+        /* 태그 자동완성 스타일 */
+        .autocomplete-wrapper { position: relative; }
+        .suggestions { position: absolute; top: 100%; left: 0; right: 0; background: white; border: 1px solid #ddd; border-top: none; z-index: 99; max-height: 150px; overflow-y: auto; border-radius: 0 0 8px 8px; box-shadow: 0 4px 6px rgba(0,0,0,0.1); }
+        .suggestions div { padding: 10px; cursor: pointer; border-bottom: 1px solid #eee; }
+        .suggestions div:hover { background: #f4f4f9; color: #1db954; font-weight: bold;}
+
+        .pill-container { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+        .pill { background: #e0f7e9; color: #118a3a; padding: 6px 14px; border-radius: 20px; font-size: 0.85rem; font-weight: bold; display: flex; align-items: center; gap: 8px; }
+        .pill span { cursor: pointer; color: #888; font-weight: bold; }
+        .pill span:hover { color: #d00; }
+
+        .hidden { display: none; }
+        .track { background: #fafafa; padding: 15px; margin-bottom: 10px; border-radius: 8px; border: 1px solid #eee; }
+        .track a { color: #1db954; text-decoration: none; font-weight: bold; font-size: 1.1rem; }
     </style>
 </head>
 <body>
 
-    <h2>Write your diary entry 📝</h2>
-    <textarea id="diaryText" placeholder="How was your day? (e.g. 오늘 정말 최악이었어. 너무 화가 나!)"></textarea>
+    <!-- 1. 프로필 설정 (온보딩) -->
+    <div id="onboardingSection" class="card">
+        <h2>👋 환영합니다! 프로필 설정</h2>
+        <p style="font-size: 0.9rem; color: #555;">더 정확하고 취향에 맞는 음악을 추천하기 위해 프로필을 작성해주세요.</p>
 
-    <div class="intent-section">
-        <p><strong>How do you want to use the music?</strong></p>
-        <label>
-            <input type="radio" name="intent" value="match" checked>
-            Dive into this feeling (Match Mood)
-        </label><br><br>
-        <label>
-            <input type="radio" name="intent" value="shift">
-            Change my energy (Shift Mood)
-        </label>
+        <label>사용자 ID</label>
+        <input type="text" id="userId" placeholder="예: user_123" value="user_123">
+
+        <label>🎤 좋아하는 아티스트</label>
+        <span class="help-text">쉼표(,)로 구분해서 적어주세요 (예: IU, Radiohead, 뉴진스)</span>
+        <input type="text" id="favArtists" placeholder="아티스트 입력">
+
+        <label>🎸 좋아하는 장르</label>
+        <span class="help-text">쉼표(,)로 구분해서 적어주세요 (예: Pop, Indie, R&B)</span>
+        <input type="text" id="favGenres" placeholder="장르 입력">
+
+        <label>🏷️ 선호하는 언어 / 분위기 태그</label>
+        <span class="help-text">영어 입력 시 Last.fm 태그가 자동 완성됩니다 (예: k-pop, korean, j-pop)</span>
+        <div class="autocomplete-wrapper">
+            <input type="text" id="tagInput" placeholder="태그 검색..." onkeyup="searchTags()" autocomplete="off">
+            <div id="tagSuggestions" class="suggestions"></div>
+        </div>
+        <div id="selectedTags" class="pill-container"></div>
+
+        <button onclick="saveProfile()">프로필 저장 후 일기 쓰기</button>
     </div>
 
-    <button onclick="getRecommendation()">Get Music</button>
-    <div id="loading" class="loading">Analyzing your emotions and finding music...</div>
+    <!-- 2. 일기 작성 및 추천 -->
+    <div id="diarySection" class="card hidden">
+        <h2>📝 오늘의 일기</h2>
+        <textarea id="diaryText" placeholder="오늘 하루는 어땠나요? 감정을 솔직하게 적어주세요."></textarea>
 
-    <div id="results">
+        <label>🎧 추천받을 음악의 방향은?</label>
+        <div style="margin-top: 10px; background: #f9f9f9; padding: 15px; border-radius: 8px; border: 1px solid #eee;">
+            <label style="margin-top: 0;">
+                <input type="radio" name="intent" value="match" checked>
+                지금 감정에 깊이 빠지기 (분위기 유지)
+            </label>
+            <label>
+                <input type="radio" name="intent" value="shift">
+                기분 전환하기 (다른 감정으로 유도)
+            </label>
+        </div>
+
+        <button onclick="getRecommendation()">음악 추천받기</button>
+        <div id="loading" style="display:none; text-align:center; margin-top:15px; color:#666;">감정을 분석하고 음악을 찾고 있습니다...</div>
+    </div>
+
+    <!-- 3. 추천 결과 화면 -->
+    <div id="resultsSection" class="card hidden">
         <h3 id="emotionResult"></h3>
         <div id="trackList"></div>
+        <button onclick="resetDiary()" style="background: #e0e0e0; color: #333;">새로운 일기 쓰기</button>
     </div>
 
     <script>
+        let currentUser = "guest"; // Default fallback
+        let selectedTagsArray = [];
+
+        // --- 태그 자동완성 로직 ---
+        let searchTimeout = null;
+        async function searchTags() {
+            clearTimeout(searchTimeout);
+            const q = document.getElementById('tagInput').value;
+
+            if (q.length < 1) {
+                document.getElementById('tagSuggestions').innerHTML = '';
+                return;
+            }
+
+            // 디바운싱: 사용자가 타이핑을 멈추고 0.3초 뒤에 API 호출
+            searchTimeout = setTimeout(async () => {
+                try {
+                    const res = await fetch(`/api/tags/autocomplete?q=${q}`);
+                    const data = await res.json();
+                    let html = '';
+                    data.tags.forEach(t => {
+                        html += `<div onclick="addTag('${t}')">${t}</div>`;
+                    });
+                    document.getElementById('tagSuggestions').innerHTML = html;
+                } catch (e) {
+                    console.error("Tag API error", e);
+                }
+            }, 300);
+        }
+
+        function addTag(tag) {
+            if(!selectedTagsArray.includes(tag)) {
+                selectedTagsArray.push(tag);
+                renderTags();
+            }
+            document.getElementById('tagInput').value = '';
+            document.getElementById('tagSuggestions').innerHTML = '';
+        }
+
+        function renderTags() {
+            const container = document.getElementById('selectedTags');
+            container.innerHTML = selectedTagsArray.map(t =>
+                `<div class="pill">${t} <span onclick="removeTag('${t}')">✕</span></div>`
+            ).join('');
+        }
+
+        function removeTag(tag) {
+            selectedTagsArray = selectedTagsArray.filter(t => t !== tag);
+            renderTags();
+        }
+
+        // --- 프로필 저장 로직 ---
+        async function saveProfile() {
+            const userId = document.getElementById('userId').value;
+            if(!userId) { alert("사용자 ID를 입력해주세요!"); return; }
+
+            const artists = document.getElementById('favArtists').value.split(',').map(s => s.trim()).filter(s => s);
+            const genres = document.getElementById('favGenres').value.split(',').map(s => s.trim()).filter(s => s);
+
+            const payload = {
+                user_id: userId,
+                favorite_artists: artists,
+                favorite_genres: genres,
+                default_tags: selectedTagsArray
+            };
+
+            try {
+                await fetch('/api/users/onboard', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(payload)
+                });
+
+                currentUser = userId; // ID is saved for the music fetch!
+                document.getElementById('onboardingSection').classList.add('hidden');
+                document.getElementById('diarySection').classList.remove('hidden');
+            } catch(e) {
+                alert("서버 연결에 실패했습니다.");
+            }
+        }
+
+        // --- 음악 추천 요청 로직 ---
         async function getRecommendation() {
             const text = document.getElementById('diaryText').value;
             const intent = document.querySelector('input[name="intent"]:checked').value;
 
-            if (!text) { alert("Please write something first!"); return; }
+            if (!text) { alert("일기를 작성해주세요!"); return; }
 
             document.getElementById('loading').style.display = 'block';
-            document.getElementById('results').style.display = 'none';
+            document.getElementById('resultsSection').classList.add('hidden');
 
             try {
                 const response = await fetch('/recommend', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ text: text, intent: intent })
+                    body: JSON.stringify({
+                        user_id: currentUser, // Sent so the backend can look up the default tags!
+                        text: text,
+                        intent: intent
+                    })
                 });
 
                 const data = await response.json();
 
                 document.getElementById('loading').style.display = 'none';
-                document.getElementById('results').style.display = 'block';
+                document.getElementById('diarySection').classList.add('hidden');
+                document.getElementById('resultsSection').classList.remove('hidden');
 
-                // Show Emotion
                 document.getElementById('emotionResult').innerText =
-                    `Detected Emotion: ${data.emotion} (${(data.confidence * 100).toFixed(1)}%)`;
+                    `분석된 감정: ${data.emotion} (${(data.confidence * 100).toFixed(1)}%)`;
 
-                // Show Tracks
                 const trackList = document.getElementById('trackList');
                 trackList.innerHTML = "";
                 data.tracks.forEach(track => {
                     trackList.innerHTML += `
                         <div class="track">
                             <a href="${track.url}" target="_blank">${track.title}</a><br>
-                            <small>by ${track.artist}</small>
+                            <small>🎤 ${track.artist}</small>
                         </div>
                     `;
                 });
 
             } catch (error) {
                 document.getElementById('loading').style.display = 'none';
-                alert("Error connecting to server. Is FastAPI running?");
+                alert("오류가 발생했습니다. 백엔드가 실행 중인지 확인해주세요.");
                 console.error(error);
             }
+        }
+
+        function resetDiary() {
+            document.getElementById('diaryText').value = '';
+            document.getElementById('resultsSection').classList.add('hidden');
+            document.getElementById('diarySection').classList.remove('hidden');
         }
     </script>
 </body>
