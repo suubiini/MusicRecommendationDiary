@@ -2,14 +2,20 @@ from fastapi import FastAPI, HTTPException, Depends
 from fastapi.responses import FileResponse
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy.orm import Session
-from database import get_db, User, ListeningHistory
+from database import get_db, User, ListeningHistory, SessionLocal, Base, engine
 import json
 from pydantic import BaseModel
 import httpx
-import random
 import os
 import asyncio
 from dotenv import load_dotenv
+import uvicorn
+import torch
+import torch.nn.functional as F
+from transformers import AutoTokenizer, AutoModelForSequenceClassification
+import random
+
+TOP_TAGS_CACHE = []
 
 USE_QUANTIZED_MODEL = False
 
@@ -18,6 +24,7 @@ load_dotenv()
 LASTFM_API_KEY = os.getenv("LASTFM_API_KEY")
 if not LASTFM_API_KEY:
     raise ValueError("Missing LASTFM_API_KEY! Please check your .env file.")
+
 TOKENIZER_PATH = "./tokenizer"
 
 import torch
@@ -116,6 +123,33 @@ CUSTOM_LABELS = {
     "LABEL_5": "Joy"
 }
 
+EMOTION_SPOTIFY_MAP = {
+    "LABEL_0": { # Anger
+        "match": {"min_energy": 0.7, "max_energy": 1.0, "min_valence": 0.0, "max_valence": 0.4},
+        "shift": {"min_energy": 0.0, "max_energy": 0.4, "min_valence": 0.6, "max_valence": 1.0}
+    },
+    "LABEL_1": { # Sadness
+        "match": {"min_energy": 0.0, "max_energy": 0.4, "min_valence": 0.0, "max_valence": 0.4},
+        "shift": {"min_energy": 0.6, "max_energy": 1.0, "min_valence": 0.7, "max_valence": 1.0}
+    },
+    "LABEL_2": { # Anxiety
+        "match": {"min_energy": 0.5, "max_energy": 0.8, "min_valence": 0.0, "max_valence": 0.4},
+        "shift": {"min_energy": 0.0, "max_energy": 0.4, "min_valence": 0.6, "max_valence": 1.0}
+    },
+    "LABEL_3": { # Hurt
+        "match": {"min_energy": 0.0, "max_energy": 0.5, "min_valence": 0.0, "max_valence": 0.4},
+        "shift": {"min_energy": 0.4, "max_energy": 0.7, "min_valence": 0.6, "max_valence": 1.0}
+    },
+    "LABEL_4": { # Embarrassment
+        "match": {"min_energy": 0.6, "max_energy": 1.0, "min_valence": 0.0, "max_valence": 0.5},
+        "shift": {"min_energy": 0.0, "max_energy": 0.5, "min_valence": 0.6, "max_valence": 1.0}
+    },
+    "LABEL_5": { # Joy
+        "match": {"min_energy": 0.6, "max_energy": 1.0, "min_valence": 0.7, "max_valence": 1.0},
+        "shift": {"min_energy": 0.0, "max_energy": 0.5, "min_valence": 0.5, "max_valence": 0.7}
+    }
+}
+
 # 2. Initialize FastAPI app
 app = FastAPI(title="ELECTRA Sentiment Analysis API")
 
@@ -146,8 +180,7 @@ except Exception as e:
     raise RuntimeError(f"Could not load model.") from e
 
 
-# Helper 1: Fetch tracks from Last.fm
-async def fetch_lastfm_tracks(tag: str, limit: int = 5):
+async def fetch_lastfm_tracks(tag: str, limit: int = 50):
     url = "https://ws.audioscrobbler.com/2.0/"
     params = {
         "method": "tag.gettoptracks",
@@ -156,77 +189,90 @@ async def fetch_lastfm_tracks(tag: str, limit: int = 5):
         "format": "json",
         "limit": limit
     }
+    async with httpx.AsyncClient() as client:
+        try:
+            res = await client.get(url, params=params)
+            if res.status_code == 200:
+                data = res.json()
+                return data.get("tracks", {}).get("track", [])
+        except Exception as e:
+            print(f"Error fetching Last.fm tracks: {e}")
+    return []
+
+async def fetch_lastfm_artist_tracks(artist: str, limit: int = 50):
+    url = "https://ws.audioscrobbler.com/2.0/"
+    params = {
+        "method": "artist.gettoptracks",
+        "artist": artist,
+        "api_key": LASTFM_API_KEY,
+        "format": "json",
+        "limit": limit
+    }
+    async with httpx.AsyncClient() as client:
+        try:
+            res = await client.get(url, params=params)
+            if res.status_code == 200:
+                data = res.json()
+                return data.get("toptracks", {}).get("track", [])
+        except Exception as e:
+            print(f"Error fetching Last.fm artist tracks: {e}")
+    return []
+
+@app.on_event("startup")
+async def startup_event():
+    global TOP_TAGS_CACHE
+    url = "https://ws.audioscrobbler.com/2.0/"
+    params = {
+        "method": "chart.gettoptags",
+        "api_key": LASTFM_API_KEY,
+        "format": "json",
+        "limit": 1000
+    }
     headers = {"User-Agent": "DiaryMusicRecommender/1.0"}
     async with httpx.AsyncClient(timeout=10.0) as client:
         try:
             response = await client.get(url, params=params, headers=headers)
             response.raise_for_status()
             data = response.json()
-            tracks = []
-            if "tracks" in data and "track" in data["tracks"]:
-                for t in data["tracks"]["track"]:
-                    tracks.append(Track(title=t["name"], artist=t["artist"]["name"], url=t["url"]))
-            return tracks
+            if "tags" in data and "tag" in data["tags"]:
+                TOP_TAGS_CACHE = [t["name"].lower() for t in data["tags"]["tag"]]
+                print(f"Loaded {len(TOP_TAGS_CACHE)} top tags for autocomplete.")
         except Exception as e:
-            print(f"Last.fm API Error: {e}")
-            return []
-
-# Helper 2: Fetch individual tags for a specific track
-async def get_track_tags(client, track_name, artist_name):
-    url = "https://ws.audioscrobbler.com/2.0/"
-    params = {
-        "method": "track.gettoptags",
-        "track": track_name,
-        "artist": artist_name,
-        "api_key": LASTFM_API_KEY,
-        "format": "json",
-        "autocorrect": 1
-    }
-    headers = {"User-Agent": "DiaryMusicRecommender/1.0"}
-    try:
-        response = await client.get(url, params=params, headers=headers)
-        data = response.json()
-        tags = []
-        if "toptags" in data and "tag" in data["toptags"]:
-            tag_data = data["toptags"]["tag"]
-            if isinstance(tag_data, list):
-                tags = [t["name"].lower() for t in tag_data]
-            elif isinstance(tag_data, dict):
-                tags = [tag_data["name"].lower()]
-        return tags
-    except Exception:
-        return []
+            print(f"Error loading top tags: {e}")
 
 @app.get("/api/tags/autocomplete")
 async def autocomplete_tags(q: str = ""):
     if not q:
         return {"tags": []}
 
+    q_lower = q.lower()
+    matches = [t for t in TOP_TAGS_CACHE if q_lower in t]
+    matches.sort(key=lambda x: (not x.startswith(q_lower), x))
+    return {"tags": matches[:10]}
+
+@app.get("/api/artists/autocomplete")
+async def autocomplete_artists(q: str = ""):
+    if not q:
+        return {"artists": []}
+        
     url = "https://ws.audioscrobbler.com/2.0/"
     params = {
-        "method": "tag.search",
-        "tag": q,
+        "method": "artist.search",
+        "artist": q,
         "api_key": LASTFM_API_KEY,
         "format": "json",
         "limit": 10
     }
-    headers = {"User-Agent": "DiaryMusicRecommender/1.0"}
-    async with httpx.AsyncClient(timeout=10.0) as client:
+    async with httpx.AsyncClient() as client:
         try:
-            response = await client.get(url, params=params, headers=headers)
-            data = response.json()
-            tags = []
-            if "results" in data and "tagmatches" in data["results"]:
-                tag_list = data["results"]["tagmatches"]["tag"]
-                # Last.fm returns a dict if there's only 1 match, or a list if there are multiple
-                if isinstance(tag_list, list):
-                    tags = [t["name"].lower() for t in tag_list]
-                elif isinstance(tag_list, dict):
-                    tags = [tag_list["name"].lower()]
-            return {"tags": tags}
+            res = await client.get(url, params=params)
+            if res.status_code == 200:
+                data = res.json()
+                matches = [a["name"] for a in data.get("results", {}).get("artistmatches", {}).get("artist", [])]
+                return {"artists": matches}
         except Exception as e:
-            print(f"Error fetching tags: {e}")
-            return {"tags": []}
+            print(f"Error searching Last.fm artists: {e}")
+    return {"artists": []}
 
 @app.post("/api/users/onboard")
 def onboard_user(request: OnboardRequest, db: Session = Depends(get_db)):
@@ -279,40 +325,62 @@ async def recommend_music(request: DiaryRequest, db: Session = Depends(get_db)):
 
     tracks = []
 
-    # 3. INTERSECTION LOGIC: If user has a default tag (e.g., "k-pop")
+    # 3. INTERSECTION LOGIC with Last.fm
     if default_tags:
         user_base_tag = random.choice(default_tags)
-        print(f"\n🔍 [DEBUG] Trying to find '{user_base_tag}' tracks that match emotions: {intent_tags}")
+        
+        base_tracks = await fetch_lastfm_tracks(user_base_tag, limit=100)
+        emotion_tracks = await fetch_lastfm_tracks(chosen_tag, limit=100)
+        
+        # Find intersection
+        base_urls = {t["url"] for t in base_tracks if "url" in t}
+        intersection = [t for t in emotion_tracks if t.get("url") in base_urls]
+        
+        if intersection:
+            random.shuffle(intersection)
+            for t in intersection:
+                existing_urls = [existing.url for existing in tracks]
+                if t["url"] not in existing_urls:
+                    tracks.append(Track(
+                        title=t["name"], 
+                        artist=t["artist"]["name"], 
+                        url=t["url"]
+                    ))
+                if len(tracks) >= 5:
+                    break
 
-        # Fetch 50 popular tracks of the user's default tag
-        base_tracks = await fetch_lastfm_tracks(user_base_tag, limit=50)
-
-        if base_tracks:
-            # Randomly check 20 of them simultaneously to find emotional overlaps
-            candidates = random.sample(base_tracks, min(20, len(base_tracks)))
-
-            async with httpx.AsyncClient(timeout=15.0) as client:
-                # return_exceptions=True prevents one failed HTTP call from crashing the whole server
-                tasks = [get_track_tags(client, t.title, t.artist) for t in candidates]
-                results = await asyncio.gather(*tasks, return_exceptions=True)
-
-                for track, track_tags in zip(candidates, results):
-                    if isinstance(track_tags, list):
-                        overlap = set(track_tags).intersection(set(intent_tags))
-                        if overlap:
-                            print(f"✅ [DEBUG] Match found! '{track.title}' has overlapping tags: {overlap}")
-                            tracks.append(track)
-                            if len(tracks) >= 5:
-                                break
-    # 4. FALLBACK LOGIC: If intersection didn't find enough songs, fill the rest with standard emotion tags
+    # 4. FALLBACK LOGIC: If intersection didn't find enough songs, fallback to fav artists/genres
     if len(tracks) < 5:
-        print(f"⚠️ [DEBUG] Could only find {len(tracks)} default tag matches. Falling back to global tag: {chosen_tag}")
-        fallback_tracks = await fetch_lastfm_tracks(chosen_tag, limit=10)
-        for t in fallback_tracks:
-            if t.url not in [existing.url for existing in tracks]:
-                tracks.append(t)
-            if len(tracks) >= 5:
-                break
+        print(f"⚠️ [DEBUG] Could only find {len(tracks)} default tag matches. Falling back to fav artists/genres.")
+        fallback_tracks = []
+        
+        fav_artists = json.loads(user.favorite_artists_json) if user and user.favorite_artists_json else []
+        fav_genres = json.loads(user.favorite_genres_json) if user and user.favorite_genres_json else []
+        
+        if fav_artists:
+            artist = random.choice(fav_artists)
+            fallback_tracks.extend(await fetch_lastfm_artist_tracks(artist, limit=50))
+        if fav_genres:
+            genre = random.choice(fav_genres)
+            fallback_tracks.extend(await fetch_lastfm_tracks(genre, limit=50))
+            
+        if not fallback_tracks:
+            # Absolute fallback if user has no fav artists or genres
+            fallback_tracks = await fetch_lastfm_tracks(chosen_tag, limit=50)
+        
+        if fallback_tracks:
+            random.shuffle(fallback_tracks)
+            for t in fallback_tracks:
+                existing_urls = [existing.url for existing in tracks]
+                if t.get("url") and t["url"] not in existing_urls:
+                    artist_name = t["artist"]["name"] if isinstance(t.get("artist"), dict) else t.get("artist", "Unknown")
+                    tracks.append(Track(
+                        title=t["name"], 
+                        artist=artist_name, 
+                        url=t["url"]
+                    ))
+                if len(tracks) >= 5:
+                    break
 
     return RecommendationResponse(
         emotion=emotion_name,

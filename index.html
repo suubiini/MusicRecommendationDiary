@@ -43,11 +43,13 @@
 
         <label>🎤 좋아하는 아티스트</label>
         <span class="help-text">쉼표(,)로 구분해서 적어주세요 (예: IU, Radiohead, 뉴진스)</span>
-        <input type="text" id="favArtists" placeholder="아티스트 입력">
+        <input type="text" id="favArtists" placeholder="아티스트 입력" list="artistSuggestions" oninput="searchArtists()">
+        <datalist id="artistSuggestions"></datalist>
 
         <label>🎸 좋아하는 장르</label>
         <span class="help-text">쉼표(,)로 구분해서 적어주세요 (예: Pop, Indie, R&B)</span>
-        <input type="text" id="favGenres" placeholder="장르 입력">
+        <input type="text" id="favGenres" placeholder="장르 입력" list="genreSuggestions" oninput="searchGenres()">
+        <datalist id="genreSuggestions"></datalist>
 
         <label>🏷️ 선호하는 언어 / 분위기 태그</label>
         <span class="help-text">영어 입력 시 Last.fm 태그가 자동 완성됩니다 (예: k-pop, korean, j-pop)</span>
@@ -94,28 +96,70 @@
 
         // --- 태그 자동완성 로직 ---
         let searchTimeout = null;
+        let artistTimeout = null;
+        let genreTimeout = null;
+
         async function searchTags() {
             clearTimeout(searchTimeout);
             const q = document.getElementById('tagInput').value;
-
             if (q.length < 1) {
-                document.getElementById('tagSuggestions').innerHTML = '';
+                document.getElementById('tagSuggestions').innerHTML = "";
                 return;
             }
-
-            // 디바운싱: 사용자가 타이핑을 멈추고 0.3초 뒤에 API 호출
             searchTimeout = setTimeout(async () => {
-                try {
-                    const res = await fetch(`/api/tags/autocomplete?q=${q}`);
-                    const data = await res.json();
-                    let html = '';
-                    data.tags.forEach(t => {
-                        html += `<div onclick="addTag('${t}')">${t}</div>`;
-                    });
-                    document.getElementById('tagSuggestions').innerHTML = html;
-                } catch (e) {
-                    console.error("Tag API error", e);
-                }
+                const res = await fetch(`http://127.0.0.1:8000/api/tags/autocomplete?q=${q}`);
+                const data = await res.json();
+                const container = document.getElementById('tagSuggestions');
+                container.innerHTML = "";
+                data.tags.forEach(t => {
+                    const div = document.createElement('div');
+                    div.innerText = t;
+                    div.onclick = () => addTag(t);
+                    container.appendChild(div);
+                });
+            }, 300);
+        }
+
+        async function searchArtists() {
+            clearTimeout(artistTimeout);
+            const val = document.getElementById('favArtists').value;
+            const q = val.split(',').pop().trim();
+            if (q.length < 2) return;
+            
+            artistTimeout = setTimeout(async () => {
+                const res = await fetch(`http://127.0.0.1:8000/api/artists/autocomplete?q=${q}`);
+                const data = await res.json();
+                const datalist = document.getElementById('artistSuggestions');
+                datalist.innerHTML = "";
+                data.artists.forEach(a => {
+                    const option = document.createElement('option');
+                    // We need to replace only the last part of the comma separated string
+                    const parts = val.split(',');
+                    parts[parts.length - 1] = " " + a;
+                    option.value = parts.join(',').trim();
+                    datalist.appendChild(option);
+                });
+            }, 300);
+        }
+
+        async function searchGenres() {
+            clearTimeout(genreTimeout);
+            const val = document.getElementById('favGenres').value;
+            const q = val.split(',').pop().trim();
+            if (q.length < 1) return;
+            
+            genreTimeout = setTimeout(async () => {
+                const res = await fetch(`http://127.0.0.1:8000/api/tags/autocomplete?q=${q}`);
+                const data = await res.json();
+                const datalist = document.getElementById('genreSuggestions');
+                datalist.innerHTML = "";
+                data.tags.forEach(t => {
+                    const option = document.createElement('option');
+                    const parts = val.split(',');
+                    parts[parts.length - 1] = " " + t;
+                    option.value = parts.join(',').trim();
+                    datalist.appendChild(option);
+                });
             }, 300);
         }
 
