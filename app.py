@@ -83,35 +83,34 @@ class SentimentResponse(BaseModel):
 EMOTION_TAG_MAP = {
     "LABEL_0": {
         "name": "분노 (Anger)",
-        "match": ["angry", "hard rock", "metal", "punk", "rock", "hip hop", "rap", "screamo"],
-        "shift": ["chillout", "ambient", "piano", "healing", "calm", "acoustic", "lo-fi"]
+        "match": ["angry", "heavy metal", "death metal", "hard rock", "punk", "screamo", "aggressive", "intense", "hardcore", "thrash metal", "grunge", "rap", "hip hop", "rage", "metalcore", "nu metal"],
+        "shift": ["chillout", "ambient", "calm", "healing", "acoustic", "lo-fi", "soothing", "meditation", "peaceful", "relax", "soft", "classical", "quiet", "smooth"]
     },
     "LABEL_1": {
         "name": "슬픔 (Sadness)",
-        "match": ["sad", "melancholy", "sadcore", "cry", "ballad", "emotional", "soul", "indie"],
-        "shift": ["happy", "sunshine", "upbeat", "indie pop", "dance", "pop", "fun", "energy"]
+        "match": ["sad", "melancholy", "sadcore", "cry", "ballad", "emotional", "soul", "indie", "depressive", "bittersweet", "lonely", "melancholic", "heartbreak", "slow", "tearjerker", "gloom", "depressing"],
+        "shift": ["happy", "sunshine", "upbeat", "indie pop", "dance", "pop", "fun", "energy", "energetic", "cheerful", "feel good", "party", "lively", "uplifting", "summer"]
     },
     "LABEL_2": {
         "name": "불안 (Anxiety)",
-        "match": ["dark ambient", "sad", "anxious", "dark", "creepy", "atmospheric"],
-        "shift": ["comfort", "warm", "lo-fi", "acoustic", "healing", "piano", "chill"]
+        "match": ["dark ambient", "sad", "anxious", "dark", "creepy", "atmospheric", "tense", "drone", "unsettling", "noise", "industrial", "chaotic", "intense", "experimental"],
+        "shift": ["comfort", "warm", "lo-fi", "acoustic", "healing", "piano", "chill", "soothing", "ambient", "relax", "calm", "easy listening", "meditation", "peaceful", "gentle"]
     },
     "LABEL_3": {
         "name": "상처 (Hurt)",
-        "match": ["heartbreak", "emotional", "sad", "breakup", "ballad"],
-        "shift": ["hopeful", "uplifting", "healing", "feel good", "acoustic"]
+        "match": ["heartbreak", "emotional", "sad", "breakup", "ballad", "tearjerker", "longing", "nostalgic", "acoustic", "sadcore", "soul", "blues", "melancholy", "missing you", "sorrow"],
+        "shift": ["hopeful", "uplifting", "healing", "feel good", "acoustic", "sunshine", "warm", "comfort", "inspirational", "bright", "happy", "positive", "joy"]
     },
     "LABEL_4": {
         "name": "당황 (Embarrassment)",
-        "match": ["indie", "alternative", "chaotic", "noise", "experimental"],
-        "shift": ["ambient", "focus", "lo-fi", "relax", "chillout", "calm"]
+        "match": ["indie", "alternative", "chaotic", "noise", "experimental", "quirky", "weird", "avant-garde", "raw", "eclectic", "fast", "punk", "ska"],
+        "shift": ["ambient", "focus", "lo-fi", "relax", "chillout", "calm", "smooth", "jazz", "easy listening", "slow", "soft", "gentle", "piano", "acoustic"]
     },
     "LABEL_5": {
         "name": "기쁨 (Joy)",
-        "match": ["happy", "upbeat", "feel good", "pop", "dance", "fun", "summer"],
-        "shift": ["chill", "acoustic", "calm", "lo-fi", "relaxing"]
+        "match": ["happy", "upbeat", "feel good", "pop", "dance", "fun", "summer", "cheerful", "energetic", "party", "sunshine", "lively", "exciting", "electronic", "disco", "funk"],
+        "shift": ["chill", "acoustic", "calm", "lo-fi", "relaxing", "smooth", "easy listening", "quiet", "soft", "ambient", "mellow", "sleep"]
     }
-
 }
 
 CUSTOM_LABELS = {
