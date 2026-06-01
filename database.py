@@ -16,9 +16,15 @@ class User(Base):
     __tablename__ = "users"
 
     user_id = Column(String, primary_key=True, index=True)
+    password_hash = Column(String, nullable=True)
     favorite_artists_json = Column(String, default="[]")
     favorite_genres_json = Column(String, default="[]")
     default_tags_json = Column(String, default="[]") # ["k-pop", "korean"]
+    spotify_access_token = Column(String, nullable=True)
+    spotify_refresh_token = Column(String, nullable=True)
+    youtube_access_token = Column(String, nullable=True)
+    youtube_refresh_token = Column(String, nullable=True)
+    youtube_oauth_json = Column(String, nullable=True)
 
     def set_preferences(self, artists, genres, tags):
         self.favorite_artists_json = json.dumps(artists)

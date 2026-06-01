@@ -1,4 +1,4 @@
-from fastapi import FastAPI, HTTPException, Depends
+from fastapi import FastAPI, HTTPException, Depends, Request
 from fastapi.responses import FileResponse
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy.orm import Session
@@ -14,6 +14,23 @@ import torch
 import torch.nn.functional as F
 from transformers import AutoTokenizer, AutoModelForSequenceClassification
 import random
+from datasets import load_dataset
+import pandas as pd
+from fastapi.responses import RedirectResponse
+import base64
+import urllib.parse
+import duckdb
+import jwt
+import bcrypt
+from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
+import datetime
+from ytmusicapi.auth.oauth import OAuthCredentials
+from ytmusicapi import YTMusic
+
+class YouTubeDeviceTokenRequest(BaseModel):
+    device_code: str
+
+oauth2_scheme = OAuth2PasswordBearer(tokenUrl="api/login")
 
 TOP_TAGS_CACHE = []
 
@@ -24,6 +41,16 @@ load_dotenv()
 LASTFM_API_KEY = os.getenv("LASTFM_API_KEY")
 if not LASTFM_API_KEY:
     raise ValueError("Missing LASTFM_API_KEY! Please check your .env file.")
+
+SPOTIFY_CLIENT_ID = os.getenv("SPOTIFY_CLIENT_ID")
+SPOTIFY_CLIENT_SECRET = os.getenv("SPOTIFY_CLIENT_SECRET")
+
+YOUTUBE_CLIENT_ID = os.getenv("YOUTUBE_CLIENT_ID_TV", os.getenv("YOUTUBE_CLIENT_ID"))
+YOUTUBE_CLIENT_SECRET = os.getenv("YOUTUBE_CLIENT_SECRET_TV", os.getenv("YOUTUBE_CLIENT_SECRET"))
+
+SECRET_KEY = os.getenv("SECRET_KEY", "fallback_secret_key_123")
+ALGORITHM = "HS256"
+ACCESS_TOKEN_EXPIRE_MINUTES = 60 * 24 * 7 # 1 week
 
 TOKENIZER_PATH = "./tokenizer"
 
@@ -74,6 +101,10 @@ class RecommendationResponse(BaseModel):
 
 class TextRequest(BaseModel):
     text: str
+
+class UserAuth(BaseModel):
+    username: str
+    password: str
 
 class SentimentResponse(BaseModel):
     label: str
@@ -161,6 +192,204 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+@app.get("/")
+async def serve_index():
+    return FileResponse("index.html")
+
+def create_access_token(data: dict):
+    to_encode = data.copy()
+    expire = datetime.datetime.utcnow() + datetime.timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
+    to_encode.update({"exp": expire})
+    encoded_jwt = jwt.encode(to_encode, SECRET_KEY, algorithm=ALGORITHM)
+    return encoded_jwt
+
+async def get_current_user(token: str = Depends(oauth2_scheme), db: Session = Depends(get_db)):
+    try:
+        payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
+        username: str = payload.get("sub")
+        if username is None:
+            raise HTTPException(status_code=401, detail="Invalid token")
+    except jwt.PyJWTError:
+        raise HTTPException(status_code=401, detail="Invalid token")
+    
+    user = db.query(User).filter(User.user_id == username).first()
+    if user is None:
+        raise HTTPException(status_code=401, detail="User not found")
+    return user
+
+@app.post("/api/register")
+def register(user: UserAuth, db: Session = Depends(get_db)):
+    if db.query(User).filter(User.user_id == user.username).first():
+        raise HTTPException(status_code=400, detail="Username already registered")
+    
+    hashed_password = bcrypt.hashpw(user.password.encode('utf-8'), bcrypt.gensalt()).decode('utf-8')
+    new_user = User(user_id=user.username, password_hash=hashed_password)
+    db.add(new_user)
+    db.commit()
+    return {"message": "User created successfully"}
+
+@app.post("/api/login")
+def login(form_data: OAuth2PasswordRequestForm = Depends(), db: Session = Depends(get_db)):
+    user = db.query(User).filter(User.user_id == form_data.username).first()
+    if not user or not user.password_hash:
+        raise HTTPException(status_code=400, detail="Incorrect username or password")
+        
+    try:
+        if not bcrypt.checkpw(form_data.password.encode('utf-8'), user.password_hash.encode('utf-8')):
+            raise HTTPException(status_code=400, detail="Incorrect username or password")
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Incorrect username or password")
+    
+    access_token = create_access_token(data={"sub": user.user_id})
+    return {"access_token": access_token, "token_type": "bearer"}
+
+@app.get("/api/users/me")
+def get_me(current_user: User = Depends(get_current_user)):
+    return {
+        "user_id": current_user.user_id,
+        "spotify_linked": bool(current_user.spotify_access_token),
+        "youtube_linked": bool(current_user.youtube_oauth_json),
+        "favorite_artists": json.loads(current_user.favorite_artists_json) if current_user.favorite_artists_json else [],
+        "favorite_genres": json.loads(current_user.favorite_genres_json) if current_user.favorite_genres_json else []
+    }
+
+@app.get("/auth/login")
+async def spotify_login(request: Request, user_id: str):
+    scope = "user-top-read"
+    auth_url = "https://accounts.spotify.com/authorize"
+    redirect_uri = str(request.url_for('spotify_callback'))
+    if "localhost" not in redirect_uri and "127.0.0.1" not in redirect_uri and redirect_uri.startswith("http://"):
+        redirect_uri = redirect_uri.replace("http://", "https://", 1)
+        
+    params = {
+        "client_id": SPOTIFY_CLIENT_ID,
+        "response_type": "code",
+        "redirect_uri": redirect_uri,
+        "scope": scope,
+        "state": user_id
+    }
+    url = f"{auth_url}?{urllib.parse.urlencode(params)}"
+    return RedirectResponse(url)
+
+@app.get("/auth/callback")
+async def spotify_callback(request: Request, code: str, state: str, db: Session = Depends(get_db)):
+    user_id = state
+    token_url = "https://accounts.spotify.com/api/token"
+    auth_str = f"{SPOTIFY_CLIENT_ID}:{SPOTIFY_CLIENT_SECRET}"
+    b64_auth = base64.b64encode(auth_str.encode()).decode()
+    
+    headers = {
+        "Authorization": f"Basic {b64_auth}",
+        "Content-Type": "application/x-www-form-urlencoded"
+    }
+    redirect_uri = str(request.url_for('spotify_callback'))
+    if "localhost" not in redirect_uri and "127.0.0.1" not in redirect_uri and redirect_uri.startswith("http://"):
+        redirect_uri = redirect_uri.replace("http://", "https://", 1)
+        
+    data = {
+        "grant_type": "authorization_code",
+        "code": code,
+        "redirect_uri": redirect_uri
+    }
+    
+    async with httpx.AsyncClient() as client:
+        response = await client.post(token_url, data=data, headers=headers)
+        if response.status_code == 200:
+            token_info = response.json()
+            access_token = token_info.get("access_token")
+            refresh_token = token_info.get("refresh_token")
+            
+            # Save to user DB
+            user = db.query(User).filter(User.user_id == user_id).first()
+            if not user:
+                user = User(user_id=user_id)
+                db.add(user)
+            
+            user.spotify_access_token = access_token
+            user.spotify_refresh_token = refresh_token
+            
+            # Fetch top artists while we have the token
+            top_artists_url = "https://api.spotify.com/v1/me/top/artists?limit=10"
+            artist_res = await client.get(top_artists_url, headers={"Authorization": f"Bearer {access_token}"})
+            if artist_res.status_code == 200:
+                artist_data = artist_res.json()
+                top_artist_names = [a["name"] for a in artist_data.get("items", [])]
+                top_genres = []
+                for a in artist_data.get("items", []):
+                    top_genres.extend(a.get("genres", []))
+                
+                # Make genres unique
+                top_genres = list(set(top_genres))
+                
+                print(f"[AUTH] Spotify Linked for {user_id}!")
+                print(f"[AUTH] Extracted Artists: {top_artist_names}")
+                print(f"[AUTH] Extracted Genres: {top_genres}")
+                
+                user.favorite_artists_json = json.dumps(top_artist_names)
+                user.favorite_genres_json = json.dumps(top_genres)
+                
+            db.commit()
+            return RedirectResponse(url="/?spotify_linked=true")
+        else:
+            raise HTTPException(status_code=400, detail="Spotify OAuth failed")
+
+
+@app.get("/api/auth/youtube/device_code")
+def youtube_get_device_code(current_user: User = Depends(get_current_user)):
+    try:
+        oauth = OAuthCredentials(YOUTUBE_CLIENT_ID, YOUTUBE_CLIENT_SECRET)
+        code_dict = oauth.get_code()
+        return code_dict
+    except Exception as e:
+        print(f"Error getting device code: {e}")
+        raise HTTPException(status_code=400, detail="Google Cloud Console에서 만든 OAuth 클라이언트 유형이 '데스크톱 앱' 또는 'TV 및 제한된 입력 기기'가 아닙니다.")
+
+@app.post("/api/auth/youtube/device_token")
+def youtube_get_device_token(req: YouTubeDeviceTokenRequest, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    oauth = OAuthCredentials(YOUTUBE_CLIENT_ID, YOUTUBE_CLIENT_SECRET)
+    try:
+        # Polling ytmusicapi for the token
+        token_dict = oauth.token_from_code(req.device_code)
+        
+        # If the user hasn't approved yet, Google returns an error like "authorization_pending"
+        if "error" in token_dict:
+            raise ValueError(f"Token pending: {token_dict['error']}")
+        
+        # Filter out unknown keys (like 'refresh_token_expires_in') to prevent ytmusicapi crashes
+        allowed_keys = {"access_token", "refresh_token", "expires_in", "expires_at", "token_type", "scope"}
+        filtered_token = {k: v for k, v in token_dict.items() if k in allowed_keys}
+        
+        # MUST inject client_id so ytmusicapi knows this is AuthType.OAUTH_CUSTOM_CLIENT!
+        filtered_token["client_id"] = YOUTUBE_CLIENT_ID
+        
+        # Save it into the new column as JSON
+        current_user.youtube_oauth_json = json.dumps(filtered_token)
+        
+        # Immediately fetch their actual listening history!
+        yt = YTMusic(auth=json.dumps(filtered_token), oauth_credentials=oauth)
+        history = yt.get_history()
+        
+        # Extract artists from their listening history
+        artists = []
+        for item in history:
+            for artist in item.get("artists", []):
+                if artist.get("name") and artist["name"] not in artists:
+                    artists.append(artist["name"])
+        
+        print(f"[AUTH] YouTube Music Linked for {current_user.user_id}!")
+        print(f"[AUTH] Extracted Listen History Artists: {artists}")
+        
+        existing_artists = json.loads(current_user.favorite_artists_json) if current_user.favorite_artists_json else []
+        combined_artists = list(set(existing_artists + artists))
+        current_user.favorite_artists_json = json.dumps(combined_artists)
+        
+        db.commit()
+        return {"success": True}
+    except Exception as e:
+        print(f"Token pending or error: {e}")
+        raise HTTPException(status_code=400, detail="Token pending or invalid")
+
+
 # Check if GPU is available, otherwise use CPU
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 try:
@@ -243,6 +472,7 @@ async def fetch_lastfm_similar_tracks(artist: str, track: str, limit: int = 50):
 @app.on_event("startup")
 async def startup_event():
     global TOP_TAGS_CACHE
+        
     url = "https://ws.audioscrobbler.com/2.0/"
     params = {
         "method": "chart.gettoptags",
@@ -318,12 +548,11 @@ def save_history(request: HistoryRequest, db: Session = Depends(get_db)):
     return {"message": "History saved successfully"}
 
 @app.post("/recommend", response_model=RecommendationResponse)
-async def recommend_music(request: DiaryRequest, db: Session = Depends(get_db)):
+async def recommend_music(request: DiaryRequest, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
     if not request.text.strip():
         raise HTTPException(status_code=400, detail="Diary entry cannot be empty.")
 
-    # 1. Look up user's default tags
-    user = db.query(User).filter(User.user_id == request.user_id).first()
+    user = current_user
     default_tags = json.loads(user.default_tags_json) if user and user.default_tags_json else []
     # 2. Sentiment Analysis
     inputs = tokenizer(request.text, return_tensors="pt", truncation=True, max_length=512, padding=True)
@@ -343,121 +572,106 @@ async def recommend_music(request: DiaryRequest, db: Session = Depends(get_db)):
     emotion_name = emotion_data["name"]
 
     intent_tags = emotion_data["match"] if request.intent == "match" else emotion_data["shift"]
-    
-    # Shuffle tags to ensure variety
     random.shuffle(intent_tags)
 
     tracks = []
     
-    fav_artists = json.loads(user.favorite_artists_json) if user and user.favorite_artists_json else []
-    fav_genres = json.loads(user.favorite_genres_json) if user and user.favorite_genres_json else []
+    emotion_bounds = EMOTION_SPOTIFY_MAP.get(raw_label, EMOTION_SPOTIFY_MAP["LABEL_0"])
+    bounds = emotion_bounds["match"] if request.intent == "match" else emotion_bounds["shift"]
+    
+    min_e = bounds["min_energy"]
+    max_e = bounds["max_energy"]
+    min_v = bounds["min_valence"]
+    max_v = bounds["max_valence"]
+    min_d = bounds.get("min_danceability", 0.0)
+    max_d = bounds.get("max_danceability", 1.0)
+    min_l = bounds.get("min_liveness", 0.0)
+    max_l = bounds.get("max_liveness", 1.0)
 
-    # 1. Randomly inject 1-2 favorite tracks into normal suggestions
-    if fav_artists or fav_genres:
-        fav_pool = []
-        if fav_artists:
-            artist = random.choice(fav_artists)
-            fav_pool.extend(await fetch_lastfm_artist_tracks(artist, limit=50))
-        if fav_genres:
-            genre = random.choice(fav_genres)
-            fav_pool.extend(await fetch_lastfm_tracks(genre, limit=50))
-            
-        if fav_pool:
-            random.shuffle(fav_pool)
-            num_to_inject = random.randint(1, 2)
-            for t in fav_pool[:num_to_inject]:
-                if t.get("url"):
-                    artist_name = t["artist"]["name"] if isinstance(t.get("artist"), dict) else t.get("artist", "Unknown")
-                    tracks.append(Track(
-                        title=t["name"], 
-                        artist=artist_name, 
-                        url=t["url"]
-                    ))
-
-    # 3. INTERSECTION LOGIC with Last.fm
-    base_tracks = []
-    if default_tags:
-        user_base_tag = random.choice(default_tags)
-        base_tracks = await fetch_lastfm_tracks(user_base_tag, limit=100)
-        base_urls = {t["url"] for t in base_tracks if "url" in t}
-        
-        # Loop through ALL intent tags until we reach 5 tracks
-        for emotion_tag in intent_tags:
-            if len(tracks) >= 5:
-                break
-                
-            print(f"\n🔍 [DEBUG] Attempting to find intersection for tag '{user_base_tag}' AND emotion '{emotion_tag}'")
-            emotion_tracks = await fetch_lastfm_tracks(emotion_tag, limit=100)
-            
-            intersection = [t for t in emotion_tracks if t.get("url") in base_urls]
-            if intersection:
-                random.shuffle(intersection)
-                for t in intersection:
-                    existing_urls = [existing.url for existing in tracks]
-                    if t["url"] not in existing_urls:
-                        artist_name = t["artist"]["name"] if isinstance(t.get("artist"), dict) else t.get("artist", "Unknown")
-                        tracks.append(Track(
-                            title=t["name"], 
-                            artist=artist_name, 
-                            url=t["url"]
-                        ))
-                    if len(tracks) >= 5:
-                        break
-
-    # 4. SIMILAR TRACKS LOGIC
-    # If we found at least 1 track from intersections (or fav injection), use it as a seed to find similar tracks!
-    if 0 < len(tracks) < 5:
-        print(f"🔍 [DEBUG] Found {len(tracks)} tracks. Using them as seeds to find similar tracks.")
-        similar_pool = []
-        for seed_track in tracks:
-            similar_pool.extend(await fetch_lastfm_similar_tracks(seed_track.artist, seed_track.title, limit=20))
-            
-        if similar_pool:
-            random.shuffle(similar_pool)
-            for t in similar_pool:
-                existing_urls = [existing.url for existing in tracks]
-                if t.get("url") and t["url"] not in existing_urls:
-                    artist_name = t["artist"]["name"] if isinstance(t.get("artist"), dict) else t.get("artist", "Unknown")
-                    tracks.append(Track(
-                        title=t["name"], 
-                        artist=artist_name, 
-                        url=t["url"]
-                    ))
-                if len(tracks) >= 5:
-                    break
-
-    # 5. FALLBACK LOGIC: If we tried all tags and similar tracks and still don't have 5 tracks
-    if len(tracks) < 5:
-        print(f"⚠️ [DEBUG] Still only have {len(tracks)} tracks. Falling back to fav artists/genres/default tags.")
-        fallback_pool = []
-        
-        if fav_artists:
-            artist = random.choice(fav_artists)
-            fallback_pool.extend(await fetch_lastfm_artist_tracks(artist, limit=50))
-        if fav_genres:
-            genre = random.choice(fav_genres)
-            fallback_pool.extend(await fetch_lastfm_tracks(genre, limit=50))
-            
-        # Prioritize default tag over feeling
-        if base_tracks:
-            fallback_pool.extend(base_tracks)
+    track_ids = []
+    
+    # Hybrid Step A: Generate Candidate List using Spotify API
+    async with httpx.AsyncClient() as client:
+        spotify_token = None
+        if user and user.spotify_access_token:
+            spotify_token = user.spotify_access_token
         else:
-            # If user has no default tags at all, fallback to a random feeling
-            fallback_pool.extend(await fetch_lastfm_tracks(random.choice(intent_tags), limit=50))
+            # Fallback to Client Credentials flow if they only have YouTube linked
+            auth_str = f"{SPOTIFY_CLIENT_ID}:{SPOTIFY_CLIENT_SECRET}"
+            b64_auth = base64.b64encode(auth_str.encode()).decode()
+            token_res = await client.post("https://accounts.spotify.com/api/token", 
+                                          data={"grant_type": "client_credentials"},
+                                          headers={"Authorization": f"Basic {b64_auth}", "Content-Type": "application/x-www-form-urlencoded"})
+            if token_res.status_code == 200:
+                spotify_token = token_res.json().get("access_token")
+
+        if spotify_token:
+            fav_artists = json.loads(user.favorite_artists_json) if user and user.favorite_artists_json else []
+            headers = {"Authorization": f"Bearer {spotify_token}"}
             
-        if fallback_pool:
-            random.shuffle(fallback_pool)
-            for t in fallback_pool:
-                existing_urls = [existing.url for existing in tracks]
-                if t.get("url") and t["url"] not in existing_urls:
-                    artist_name = t["artist"]["name"] if isinstance(t.get("artist"), dict) else t.get("artist", "Unknown")
-                    tracks.append(Track(
-                        title=t["name"], 
-                        artist=artist_name, 
-                        url=t["url"]
-                    ))
-                if len(tracks) >= 5:
-                    break
+            # Gather up to 150 track IDs by searching Spotify for the user's top artists
+            artists_to_search = fav_artists[:5]
+            print(f"[RECOMMEND] Generating candidate list using artists: {artists_to_search}")
+            
+            for artist in artists_to_search:
+                try:
+                    res = await client.get(
+                        "https://api.spotify.com/v1/search", 
+                        params={"q": f'artist:"{artist}"', "type": "track", "limit": 25},
+                        headers=headers
+                    )
+                    if res.status_code == 200:
+                        items = res.json().get("tracks", {}).get("items", [])
+                        found_ids = [t["id"] for t in items]
+                        track_ids.extend(found_ids)
+                        print(f"  - Found {len(found_ids)} candidate tracks for '{artist}'")
+                except Exception as e:
+                    print(f"Error fetching from Spotify: {e}")
+                    
+    # Hybrid Step B: Query local DuckDB 100M Dataset
+    db_path = "spotify_features.db"
+    try:
+        con = duckdb.connect(db_path, read_only=True)
+        query = f"""
+            SELECT id, name
+            FROM tracks
+            WHERE valence BETWEEN {min_v} AND {max_v}
+              AND energy BETWEEN {min_e} AND {max_e}
+              AND danceability BETWEEN {min_d} AND {max_d}
+              AND liveness BETWEEN {min_l} AND {max_l}
+        """
+        
+        if track_ids:
+            id_list_str = ",".join([f"'{tid}'" for tid in track_ids])
+            query += f" AND id IN ({id_list_str})"
+            
+        query += " LIMIT 5"
+        
+        print(f"[DEBUG] Running DuckDB Query with track filter: {bool(track_ids)}")
+        res_df = con.execute(query).df()
+        
+        # If no tracks match the exact IDs and constraints, fallback to any matching tracks
+        if res_df.empty and track_ids:
+            print("[DEBUG] No exact matches found for user's tracks, falling back to global dataset...")
+            fallback_query = f"""
+                SELECT id, name
+                FROM tracks
+                WHERE valence BETWEEN {min_v} AND {max_v}
+                  AND energy BETWEEN {min_e} AND {max_e}
+                  AND danceability BETWEEN {min_d} AND {max_d}
+                  AND liveness BETWEEN {min_l} AND {max_l}
+                LIMIT 5
+            """
+            res_df = con.execute(fallback_query).df()
+
+        for _, row in res_df.iterrows():
+            tracks.append(Track(
+                title=row['name'],
+                artist="Spotify Track", 
+                url=f"https://open.spotify.com/track/{row['id']}"
+            ))
+    except Exception as e:
+        print(f"Error querying DuckDB: {e}")
 
     return RecommendationResponse(
         emotion=emotion_name,

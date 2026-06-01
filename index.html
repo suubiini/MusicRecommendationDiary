@@ -9,11 +9,15 @@
         .card { background: white; padding: 20px; border-radius: 12px; box-shadow: 0 4px 6px rgba(0,0,0,0.05); margin-bottom: 20px; }
         h2 { margin-top: 0; font-size: 1.5rem; color: #111; }
         label { font-weight: 600; display: block; margin-top: 15px; margin-bottom: 5px; font-size: 0.95rem;}
-        input[type="text"], textarea { width: 100%; padding: 10px; border-radius: 8px; border: 1px solid #ddd; font-size: 1rem; box-sizing: border-box; }
+        input[type="text"], input[type="password"], textarea { width: 100%; padding: 10px; border-radius: 8px; border: 1px solid #ddd; font-size: 1rem; box-sizing: border-box; }
         textarea { height: 120px; resize: vertical; }
         .help-text { font-size: 0.8rem; color: #777; margin-bottom: 10px; display: block; }
-        button { background: #1db954; color: white; border: none; padding: 12px 20px; font-size: 1rem; border-radius: 20px; cursor: pointer; width: 100%; font-weight: bold; margin-top: 20px; transition: background 0.2s;}
-        button:hover { background: #1aa34a; }
+        button { background: #111; color: white; border: none; padding: 12px 20px; font-size: 1rem; border-radius: 20px; cursor: pointer; width: 100%; font-weight: bold; margin-top: 20px; transition: background 0.2s;}
+        button:hover { background: #333; }
+        .spotify-btn { background: #1db954; }
+        .spotify-btn:hover { background: #1aa34a; }
+        .youtube-btn { background: #ff0000; }
+        .youtube-btn:hover { background: #cc0000; }
 
         /* 태그 자동완성 스타일 */
         .autocomplete-wrapper { position: relative; }
@@ -27,19 +31,31 @@
         .pill span:hover { color: #d00; }
 
         .hidden { display: none; }
-        .track { background: #fafafa; padding: 15px; margin-bottom: 10px; border-radius: 8px; border: 1px solid #eee; }
-        .track a { color: #1db954; text-decoration: none; font-weight: bold; font-size: 1.1rem; }
     </style>
 </head>
 <body>
 
+    <!-- 0. Login / Register -->
+    <div id="authSection" class="card">
+        <h2>로그인 / 회원가입</h2>
+        
+        <label>사용자 ID (Username)</label>
+        <input type="text" id="authUsername" placeholder="아이디 입력">
+        
+        <label>비밀번호 (Password)</label>
+        <input type="password" id="authPassword" placeholder="비밀번호 입력">
+        
+        <button type="button" onclick="login()">로그인</button>
+        <button type="button" onclick="register()" style="background: #eee; color: #333; margin-top: 10px;">회원가입</button>
+    </div>
+
     <!-- 1. 프로필 설정 (온보딩) -->
-    <div id="onboardingSection" class="card">
+    <div id="onboardingSection" class="card hidden">
         <h2>👋 환영합니다! 프로필 설정</h2>
         <p style="font-size: 0.9rem; color: #555;">더 정확하고 취향에 맞는 음악을 추천하기 위해 프로필을 작성해주세요.</p>
 
-        <label>사용자 ID</label>
-        <input type="text" id="userId" placeholder="예: user_123" value="user_123">
+        <button type="button" id="spotifyBtn" class="spotify-btn" onclick="loginSpotify()">🎧 Spotify 연동 (추천)</button>
+        <button type="button" id="youtubeBtn" class="youtube-btn" onclick="loginYoutube()" style="margin-top: 10px;">🎵 YouTube Music 연동</button>
 
         <label>🎤 좋아하는 아티스트</label>
         <span class="help-text">쉼표(,)로 구분해서 적어주세요 (예: IU, Radiohead, 뉴진스)</span>
@@ -51,73 +67,216 @@
         <input type="text" id="favGenres" placeholder="장르 입력" list="genreSuggestions" oninput="searchGenres()">
         <datalist id="genreSuggestions"></datalist>
 
-        <label>🏷️ 선호하는 언어 / 분위기 태그</label>
-        <span class="help-text">영어 입력 시 Last.fm 태그가 자동 완성됩니다 (예: k-pop, korean, j-pop)</span>
-        <div class="autocomplete-wrapper">
-            <input type="text" id="tagInput" placeholder="태그 검색..." onkeyup="searchTags()" autocomplete="off">
-            <div id="tagSuggestions" class="suggestions"></div>
-        </div>
-        <div id="selectedTags" class="pill-container"></div>
-
-        <button onclick="saveProfile()">프로필 저장 후 일기 쓰기</button>
+        <button type="button" onclick="saveOnboarding()">저장하고 일기 쓰기 ➡️</button>
     </div>
 
-    <!-- 2. 일기 작성 및 추천 -->
+    <!-- 2. 감성 일기 작성 -->
     <div id="diarySection" class="card hidden">
-        <h2>📝 오늘의 일기</h2>
-        <textarea id="diaryText" placeholder="오늘 하루는 어땠나요? 감정을 솔직하게 적어주세요."></textarea>
-
-        <label>🎧 추천받을 음악의 방향은?</label>
-        <div style="margin-top: 10px; background: #f9f9f9; padding: 15px; border-radius: 8px; border: 1px solid #eee;">
-            <label style="margin-top: 0;">
-                <input type="radio" name="intent" value="match" checked>
-                지금 감정에 깊이 빠지기 (분위기 유지)
+        <h2>📖 감성 일기 작성</h2>
+        <p style="font-size: 0.9rem; color: #555;">오늘 하루는 어땠나요? 감정을 솔직하게 적어주세요.</p>
+        
+        <textarea id="diaryText" placeholder="예: 오늘 비가 와서 기분이 꿀꿀했다. 아무것도 하기 싫은 날이었다..."></textarea>
+        
+        <div style="margin-top: 15px; display: flex; gap: 15px;">
+            <label style="margin: 0; display: flex; align-items: center; gap: 5px; font-weight: normal; cursor: pointer;">
+                <input type="radio" name="intent" value="match" checked> 
+                현재 감정 공감하기 (위로)
             </label>
-            <label>
-                <input type="radio" name="intent" value="shift">
-                기분 전환하기 (다른 감정으로 유도)
+            <label style="margin: 0; display: flex; align-items: center; gap: 5px; font-weight: normal; cursor: pointer;">
+                <input type="radio" name="intent" value="shift"> 
+                기분 전환하기 (반전)
             </label>
         </div>
 
-        <button onclick="getRecommendation()">음악 추천받기</button>
-        <div id="loading" style="display:none; text-align:center; margin-top:15px; color:#666;">감정을 분석하고 음악을 찾고 있습니다...</div>
+        <button type="button" onclick="getRecommendation()">AI 음악 추천받기 🎵</button>
     </div>
 
-    <!-- 3. 추천 결과 화면 -->
+    <!-- 로딩 인디케이터 -->
+    <div id="loading" class="card hidden" style="text-align: center; color: #1db954; font-weight: bold;">
+        AI가 일기를 분석하여 음악을 고르고 있습니다... ⏳
+    </div>
+
+    <!-- 3. 추천 결과 -->
     <div id="resultsSection" class="card hidden">
-        <h3 id="emotionResult"></h3>
+        <h2 id="resultEmotion">감정 분석 결과</h2>
         <div id="trackList"></div>
-        <button onclick="resetDiary()" style="background: #e0e0e0; color: #333;">새로운 일기 쓰기</button>
+        <button type="button" onclick="resetDiary()" style="background: #555;">새로운 일기 쓰기 ✍️</button>
+    </div>
+
+    <div id="deviceModal" style="display:none; position:fixed; top:50%; left:50%; transform:translate(-50%, -50%); background:white; padding:30px; border-radius:10px; box-shadow:0 10px 25px rgba(0,0,0,0.5); z-index:1000; text-align:center;">
+        <h3 style="color:#cc0000;">YouTube Music 연동</h3>
+        <p>아래 코드를 복사한 뒤, 링크를 클릭하여 입력해주세요.</p>
+        <h1 id="deviceCode" style="letter-spacing: 2px; color:#333; margin: 20px 0; user-select: all; font-family: monospace;">ABCD-EFGH</h1>
+        <a id="deviceUrl" href="#" target="_blank" style="color:#0066cc; text-decoration:none; font-weight:bold;">google.com/device</a>
+        <p style="font-size:12px; color:#666; margin-top:20px;">인증이 완료될 때까지 이 창을 닫지 마세요. 자동 완료됩니다.</p>
+        <button onclick="document.getElementById('deviceModal').style.display='none'" style="margin-top:10px; background:#eee; color:#333; border:none; padding:8px 16px; border-radius:5px; cursor:pointer;">취소</button>
     </div>
 
     <script>
-        let currentUser = "guest"; // Default fallback
-        let selectedTagsArray = [];
+        // Enforce localhost for OAuth compatibility
+        if (window.location.hostname === '127.0.0.1') {
+            window.location.href = window.location.href.replace('127.0.0.1', 'localhost');
+        }
 
-        // --- 태그 자동완성 로직 ---
-        let searchTimeout = null;
+        // Check for oauth success params in URL
+        const urlParams = new URLSearchParams(window.location.search);
+        if (urlParams.get('spotify_linked') === 'true') {
+            alert("Spotify 계정이 성공적으로 연동되었습니다!");
+            window.history.replaceState({}, document.title, "/");
+        }
+        if (urlParams.get('youtube_linked') === 'true') {
+            alert("YouTube Music 계정이 성공적으로 연동되었습니다!");
+            window.history.replaceState({}, document.title, "/");
+        }
+
+        let jwtToken = localStorage.getItem('jwt_token');
+        let currentUserId = localStorage.getItem('user_id');
+
+        // Check if already logged in
+        if (jwtToken) {
+            document.getElementById('authSection').classList.add('hidden');
+            document.getElementById('onboardingSection').classList.remove('hidden');
+            loadUserProfile();
+        }
+
+        async function loadUserProfile() {
+            try {
+                const res = await fetchWithAuth('/api/users/me');
+                if (res.ok) {
+                    const data = await res.json();
+                    
+                    if (data.spotify_linked) {
+                        const btn = document.getElementById('spotifyBtn');
+                        btn.innerHTML = '🎧 Spotify 연동됨 ✅';
+                        btn.style.background = '#1aa34a';
+                        btn.style.cursor = 'default';
+                        btn.onclick = null;
+                    }
+                    if (data.youtube_linked) {
+                        const btn = document.getElementById('youtubeBtn');
+                        btn.innerHTML = '🎵 YouTube Music 연동됨 ✅';
+                        btn.style.background = '#cc0000';
+                        btn.style.cursor = 'default';
+                        btn.onclick = null;
+                    }
+
+                    // Pre-fill fields if they have data
+                    if (data.favorite_artists && data.favorite_artists.length > 0) {
+                        document.getElementById('favArtists').value = data.favorite_artists.join(', ');
+                    }
+                    if (data.favorite_genres && data.favorite_genres.length > 0) {
+                        document.getElementById('favGenres').value = data.favorite_genres.join(', ');
+                    }
+                }
+            } catch (e) {
+                console.error("Failed to load user profile", e);
+            }
+        }
+
+        async function register() {
+            const u = document.getElementById('authUsername').value;
+            const p = document.getElementById('authPassword').value;
+            if (!u || !p) return alert("아이디와 비밀번호를 입력해주세요.");
+
+            const res = await fetch('/api/register', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ username: u, password: p })
+            });
+            if (res.ok) {
+                alert("회원가입 완료! 로그인해주세요.");
+            } else {
+                const data = await res.json();
+                alert("에러: " + data.detail);
+            }
+        }
+
+        async function login() {
+            const u = document.getElementById('authUsername').value;
+            const p = document.getElementById('authPassword').value;
+            if (!u || !p) return alert("아이디와 비밀번호를 입력해주세요.");
+
+            const formData = new URLSearchParams();
+            formData.append('username', u);
+            formData.append('password', p);
+
+            const res = await fetch('/api/login', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+                body: formData
+            });
+
+            if (res.ok) {
+                const data = await res.json();
+                jwtToken = data.access_token;
+                currentUserId = u;
+                localStorage.setItem('jwt_token', jwtToken);
+                localStorage.setItem('user_id', currentUserId);
+                
+                document.getElementById('authSection').classList.add('hidden');
+                document.getElementById('onboardingSection').classList.remove('hidden');
+            } else {
+                alert("로그인 실패: 아이디 또는 비밀번호를 확인해주세요.");
+            }
+        }
+
+        function loginSpotify() {
+            window.location.href = `/auth/login?user_id=${currentUserId}`;
+        }
+
+        async function loginYoutube() {
+            const res = await fetchWithAuth('/api/auth/youtube/device_code');
+            if (res.ok) {
+                const data = await res.json();
+                
+                // Show modal to user
+                document.getElementById('deviceModal').style.display = 'block';
+                document.getElementById('deviceCode').innerText = data.user_code;
+                document.getElementById('deviceUrl').href = data.verification_url;
+                document.getElementById('deviceUrl').innerText = data.verification_url;
+                
+                // Start polling
+                pollDeviceToken(data.device_code);
+            } else {
+                const errorData = await res.json();
+                alert("YouTube 로그인 에러:\n\n" + (errorData.detail || "알 수 없는 에러"));
+            }
+        }
+        
+        async function pollDeviceToken(deviceCode) {
+            const interval = setInterval(async () => {
+                try {
+                    const res = await fetchWithAuth('/api/auth/youtube/device_token', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ device_code: deviceCode })
+                    });
+                    
+                    if (res.ok) {
+                        clearInterval(interval);
+                        document.getElementById('deviceModal').style.display = 'none';
+                        alert("YouTube Music 계정이 성공적으로 연동되었습니다! (시청 기록 연동 완료)");
+                        loadUserProfile();
+                    }
+                } catch (e) {
+                    console.log("Polling...");
+                }
+            }, 5000);
+        }
+
         let artistTimeout = null;
         let genreTimeout = null;
 
-        async function searchTags() {
-            clearTimeout(searchTimeout);
-            const q = document.getElementById('tagInput').value;
-            if (q.length < 1) {
-                document.getElementById('tagSuggestions').innerHTML = "";
-                return;
+        async function fetchWithAuth(url, options = {}) {
+            if (!options.headers) options.headers = {};
+            options.headers['Authorization'] = `Bearer ${jwtToken}`;
+            const res = await fetch(url, options);
+            if (res.status === 401) {
+                alert("세션이 만료되었습니다. 다시 로그인해주세요.");
+                localStorage.removeItem('jwt_token');
+                window.location.reload();
             }
-            searchTimeout = setTimeout(async () => {
-                const res = await fetch(`http://127.0.0.1:8000/api/tags/autocomplete?q=${q}`);
-                const data = await res.json();
-                const container = document.getElementById('tagSuggestions');
-                container.innerHTML = "";
-                data.tags.forEach(t => {
-                    const div = document.createElement('div');
-                    div.innerText = t;
-                    div.onclick = () => addTag(t);
-                    container.appendChild(div);
-                });
-            }, 300);
+            return res;
         }
 
         async function searchArtists() {
@@ -127,13 +286,13 @@
             if (q.length < 2) return;
             
             artistTimeout = setTimeout(async () => {
-                const res = await fetch(`http://127.0.0.1:8000/api/artists/autocomplete?q=${q}`);
+                const res = await fetchWithAuth(`/api/artists/autocomplete?q=${q}`);
+                if (!res.ok) return;
                 const data = await res.json();
                 const datalist = document.getElementById('artistSuggestions');
                 datalist.innerHTML = "";
                 data.artists.forEach(a => {
                     const option = document.createElement('option');
-                    // We need to replace only the last part of the comma separated string
                     const parts = val.split(',');
                     parts[parts.length - 1] = " " + a;
                     option.value = parts.join(',').trim();
@@ -146,10 +305,11 @@
             clearTimeout(genreTimeout);
             const val = document.getElementById('favGenres').value;
             const q = val.split(',').pop().trim();
-            if (q.length < 1) return;
-            
+            if (q.length < 2) return;
+
             genreTimeout = setTimeout(async () => {
-                const res = await fetch(`http://127.0.0.1:8000/api/tags/autocomplete?q=${q}`);
+                const res = await fetchWithAuth(`/api/tags/autocomplete?q=${q}`);
+                if (!res.ok) return;
                 const data = await res.json();
                 const datalist = document.getElementById('genreSuggestions');
                 datalist.innerHTML = "";
@@ -163,50 +323,23 @@
             }, 300);
         }
 
-        function addTag(tag) {
-            if(!selectedTagsArray.includes(tag)) {
-                selectedTagsArray.push(tag);
-                renderTags();
-            }
-            document.getElementById('tagInput').value = '';
-            document.getElementById('tagSuggestions').innerHTML = '';
-        }
-
-        function renderTags() {
-            const container = document.getElementById('selectedTags');
-            container.innerHTML = selectedTagsArray.map(t =>
-                `<div class="pill">${t} <span onclick="removeTag('${t}')">✕</span></div>`
-            ).join('');
-        }
-
-        function removeTag(tag) {
-            selectedTagsArray = selectedTagsArray.filter(t => t !== tag);
-            renderTags();
-        }
-
-        // --- 프로필 저장 로직 ---
-        async function saveProfile() {
-            const userId = document.getElementById('userId').value;
-            if(!userId) { alert("사용자 ID를 입력해주세요!"); return; }
-
+        async function saveOnboarding() {
             const artists = document.getElementById('favArtists').value.split(',').map(s => s.trim()).filter(s => s);
             const genres = document.getElementById('favGenres').value.split(',').map(s => s.trim()).filter(s => s);
 
             const payload = {
-                user_id: userId,
+                user_id: currentUserId,
                 favorite_artists: artists,
                 favorite_genres: genres,
-                default_tags: selectedTagsArray
+                default_tags: []
             };
 
             try {
-                await fetch('/api/users/onboard', {
+                await fetchWithAuth('/api/users/onboard', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify(payload)
                 });
-
-                currentUser = userId; // ID is saved for the music fetch!
                 document.getElementById('onboardingSection').classList.add('hidden');
                 document.getElementById('diarySection').classList.remove('hidden');
             } catch(e) {
@@ -214,22 +347,21 @@
             }
         }
 
-        // --- 음악 추천 요청 로직 ---
         async function getRecommendation() {
             const text = document.getElementById('diaryText').value;
             const intent = document.querySelector('input[name="intent"]:checked').value;
 
             if (!text) { alert("일기를 작성해주세요!"); return; }
 
-            document.getElementById('loading').style.display = 'block';
-            document.getElementById('resultsSection').classList.add('hidden');
+            document.getElementById('loading').classList.remove('hidden');
+            document.getElementById('diarySection').classList.add('hidden');
 
             try {
-                const response = await fetch('/recommend', {
+                const response = await fetchWithAuth('/recommend', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({
-                        user_id: currentUser, // Sent so the backend can look up the default tags!
+                        user_id: currentUserId,
                         text: text,
                         intent: intent
                     })
@@ -237,62 +369,50 @@
 
                 const data = await response.json();
 
-                document.getElementById('loading').style.display = 'none';
-                document.getElementById('diarySection').classList.add('hidden');
+                document.getElementById('loading').classList.add('hidden');
                 document.getElementById('resultsSection').classList.remove('hidden');
 
-                document.getElementById('emotionResult').innerText =
-                    `분석된 감정: ${data.emotion} (${(data.confidence * 100).toFixed(1)}%)`;
+                document.getElementById('resultEmotion').innerHTML = `
+                    <span style="font-size: 2rem;">✨</span><br>
+                    AI 분석 결과: <strong>${data.emotion}</strong><br>
+                    <span style="font-size: 0.9rem; color: #555;">정확도: ${(data.confidence * 100).toFixed(1)}%</span>
+                `;
 
-                const trackList = document.getElementById('trackList');
-                trackList.innerHTML = "";
+                const list = document.getElementById('trackList');
+                list.innerHTML = "";
+
+                if (data.tracks.length === 0) {
+                    list.innerHTML = "<p>조건에 맞는 곡을 찾지 못했습니다. 😢</p>";
+                }
+
                 data.tracks.forEach(track => {
-                    const escTitle = track.title.replace(/'/g, "\\'");
-                    const escArtist = track.artist.replace(/'/g, "\\'");
-                    const escUrl = track.url.replace(/'/g, "\\'");
-                    
-                    trackList.innerHTML += `
-                        <div class="track" style="display: flex; justify-content: space-between; align-items: center;">
-                            <div>
-                                <a href="${track.url}" target="_blank">${track.title}</a><br>
-                                <small>🎤 ${track.artist}</small>
-                            </div>
-                            <button onclick="likeTrack('${escTitle}', '${escArtist}', '${escUrl}', '${data.emotion}')" style="width: auto; margin-top: 0; padding: 8px 12px; background: #eee; color: #333; font-size: 1.2rem; border-radius: 50%;" title="Like this track">👍</button>
-                        </div>
-                    `;
+                    const div = document.createElement('div');
+                    div.style.marginBottom = "15px";
+
+                    if (track.url.includes("spotify.com/track/")) {
+                        const trackId = track.url.split("/track/")[1].split("?")[0];
+                        div.innerHTML = `<iframe src="https://open.spotify.com/embed/track/${trackId}?utm_source=generator" width="100%" height="152" frameBorder="0" allowfullscreen="" allow="autoplay; clipboard-write; encrypted-media; fullscreen; picture-in-picture" loading="lazy"></iframe>`;
+                    } else {
+                        div.className = 'card';
+                        div.innerHTML = `
+                            <a href="${track.url}" target="_blank" style="color: #1db954; font-weight: bold; text-decoration: none;">${track.title}</a>
+                            <p style="margin: 5px 0 0 0; color: #555;">${track.artist}</p>
+                        `;
+                    }
+                    list.appendChild(div);
                 });
 
-            } catch (error) {
-                document.getElementById('loading').style.display = 'none';
-                alert("오류가 발생했습니다. 백엔드가 실행 중인지 확인해주세요.");
-                console.error(error);
+            } catch(e) {
+                alert("추천을 가져오는 중 오류가 발생했습니다.");
+                document.getElementById('loading').classList.add('hidden');
+                document.getElementById('diarySection').classList.remove('hidden');
             }
         }
+
         function resetDiary() {
-            document.getElementById('diaryText').value = '';
+            document.getElementById('diaryText').value = "";
             document.getElementById('resultsSection').classList.add('hidden');
             document.getElementById('diarySection').classList.remove('hidden');
-        }
-
-        async function likeTrack(title, artist, url, emotion) {
-            try {
-                await fetch('/api/users/history', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({
-                        user_id: currentUser,
-                        track_title: title,
-                        track_artist: artist,
-                        track_url: url,
-                        duration: 0,
-                        emotion_state: emotion,
-                        action: "liked"
-                    })
-                });
-                alert("👍 좋아한 곡으로 저장되었습니다!");
-            } catch(e) {
-                console.error("Failed to like track", e);
-            }
         }
     </script>
 </body>
