@@ -9,3 +9,7 @@ httpx
 sqlalchemy
 datasets
 python-multipart
+duckdb
+pyjwt
+bcrypt
+ytmusicapi

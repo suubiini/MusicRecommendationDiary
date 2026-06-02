@@ -1,3 +1,4 @@
+# pyrefly: ignore [missing-import]
 from fastapi import FastAPI, HTTPException, Depends, Request
 from fastapi.responses import FileResponse
 from fastapi.middleware.cors import CORSMiddleware
@@ -39,8 +40,6 @@ USE_QUANTIZED_MODEL = False
 load_dotenv()
 
 LASTFM_API_KEY = os.getenv("LASTFM_API_KEY")
-if not LASTFM_API_KEY:
-    raise ValueError("Missing LASTFM_API_KEY! Please check your .env file.")
 
 SPOTIFY_CLIENT_ID = os.getenv("SPOTIFY_CLIENT_ID")
 SPOTIFY_CLIENT_SECRET = os.getenv("SPOTIFY_CLIENT_SECRET")
@@ -408,89 +407,54 @@ except Exception as e:
     raise RuntimeError(f"Could not load model.") from e
 
 
-async def fetch_lastfm_tracks(tag: str, limit: int = 50):
-    print(f"🔍 [DEBUG] Searching Last.fm top tracks for tag: '{tag}' (limit={limit})")
-    url = "https://ws.audioscrobbler.com/2.0/"
-    params = {
-        "method": "tag.gettoptracks",
-        "tag": tag,
-        "api_key": LASTFM_API_KEY,
-        "format": "json",
-        "limit": limit
-    }
-    async with httpx.AsyncClient() as client:
-        try:
-            res = await client.get(url, params=params)
-            if res.status_code == 200:
-                data = res.json()
-                return data.get("tracks", {}).get("track", [])
-        except Exception as e:
-            print(f"Error fetching Last.fm tracks: {e}")
-    return []
+FALLBACK_SPOTIFY_TOKEN = None
+FALLBACK_SPOTIFY_TOKEN_EXPIRES = 0
 
-async def fetch_lastfm_artist_tracks(artist: str, limit: int = 50):
-    print(f"🔍 [DEBUG] Searching Last.fm top tracks for artist: '{artist}' (limit={limit})")
-    url = "https://ws.audioscrobbler.com/2.0/"
-    params = {
-        "method": "artist.gettoptracks",
-        "artist": artist,
-        "api_key": LASTFM_API_KEY,
-        "format": "json",
-        "limit": limit
-    }
-    async with httpx.AsyncClient() as client:
-        try:
-            res = await client.get(url, params=params)
-            if res.status_code == 200:
-                data = res.json()
-                return data.get("toptracks", {}).get("track", [])
-        except Exception as e:
-            print(f"Error fetching Last.fm artist tracks: {e}")
-    return []
+async def get_spotify_token(user: User = None):
+    global FALLBACK_SPOTIFY_TOKEN, FALLBACK_SPOTIFY_TOKEN_EXPIRES
+    if user and user.spotify_access_token:
+        return user.spotify_access_token
+        
+    import time
+    if FALLBACK_SPOTIFY_TOKEN and time.time() < FALLBACK_SPOTIFY_TOKEN_EXPIRES:
+        return FALLBACK_SPOTIFY_TOKEN
 
-async def fetch_lastfm_similar_tracks(artist: str, track: str, limit: int = 50):
-    print(f"🔍 [DEBUG] Searching Last.fm for tracks similar to: '{artist} - {track}' (limit={limit})")
-    url = "https://ws.audioscrobbler.com/2.0/"
-    params = {
-        "method": "track.getsimilar",
-        "artist": artist,
-        "track": track,
-        "api_key": LASTFM_API_KEY,
-        "format": "json",
-        "limit": limit
-    }
     async with httpx.AsyncClient() as client:
-        try:
-            res = await client.get(url, params=params)
-            if res.status_code == 200:
-                data = res.json()
-                return data.get("similartracks", {}).get("track", [])
-        except Exception as e:
-            print(f"Error fetching Last.fm similar tracks: {e}")
-    return []
+        auth_str = f"{SPOTIFY_CLIENT_ID}:{SPOTIFY_CLIENT_SECRET}"
+        b64_auth = base64.b64encode(auth_str.encode()).decode()
+        token_res = await client.post(
+            "https://accounts.spotify.com/api/token", 
+            data={"grant_type": "client_credentials"},
+            headers={
+                "Authorization": f"Basic {b64_auth}", 
+                "Content-Type": "application/x-www-form-urlencoded"
+            }
+        )
+        if token_res.status_code == 200:
+            data = token_res.json()
+            FALLBACK_SPOTIFY_TOKEN = data.get("access_token")
+            FALLBACK_SPOTIFY_TOKEN_EXPIRES = time.time() + data.get("expires_in", 3600) - 60
+            return FALLBACK_SPOTIFY_TOKEN
+    return None
 
 @app.on_event("startup")
 async def startup_event():
     global TOP_TAGS_CACHE
+    print("Fetching Spotify available genre seeds...")
+    token = await get_spotify_token()
+    if not token:
+        print("Failed to get Spotify token on startup.")
+        return
         
-    url = "https://ws.audioscrobbler.com/2.0/"
-    params = {
-        "method": "chart.gettoptags",
-        "api_key": LASTFM_API_KEY,
-        "format": "json",
-        "limit": 1000
-    }
-    headers = {"User-Agent": "DiaryMusicRecommender/1.0"}
     async with httpx.AsyncClient(timeout=10.0) as client:
         try:
-            response = await client.get(url, params=params, headers=headers)
-            response.raise_for_status()
-            data = response.json()
-            if "tags" in data and "tag" in data["tags"]:
-                TOP_TAGS_CACHE = [t["name"].lower() for t in data["tags"]["tag"]]
-                print(f"Loaded {len(TOP_TAGS_CACHE)} top tags for autocomplete.")
+            res = await client.get("https://api.spotify.com/v1/recommendations/available-genre-seeds", headers={"Authorization": f"Bearer {token}"})
+            if res.status_code == 200:
+                data = res.json()
+                TOP_TAGS_CACHE = data.get("genres", [])
+                print(f"Loaded {len(TOP_TAGS_CACHE)} genre seeds for autocomplete.")
         except Exception as e:
-            print(f"Error loading top tags: {e}")
+            print(f"Error loading Spotify genre seeds: {e}")
 
 @app.get("/api/tags/autocomplete")
 async def autocomplete_tags(q: str = ""):
@@ -507,23 +471,23 @@ async def autocomplete_artists(q: str = ""):
     if not q:
         return {"artists": []}
         
-    url = "https://ws.audioscrobbler.com/2.0/"
-    params = {
-        "method": "artist.search",
-        "artist": q,
-        "api_key": LASTFM_API_KEY,
-        "format": "json",
-        "limit": 10
-    }
+    token = await get_spotify_token()
+    if not token:
+        return {"artists": []}
+
     async with httpx.AsyncClient() as client:
         try:
-            res = await client.get(url, params=params)
+            res = await client.get(
+                "https://api.spotify.com/v1/search", 
+                params={"q": q, "type": "artist", "limit": 10},
+                headers={"Authorization": f"Bearer {token}"}
+            )
             if res.status_code == 200:
                 data = res.json()
-                matches = [a["name"] for a in data.get("results", {}).get("artistmatches", {}).get("artist", [])]
+                matches = [a["name"] for a in data.get("artists", {}).get("items", [])]
                 return {"artists": matches}
         except Exception as e:
-            print(f"Error searching Last.fm artists: {e}")
+            print(f"Error searching Spotify artists: {e}")
     return {"artists": []}
 
 @app.post("/api/users/onboard")
@@ -591,42 +555,48 @@ async def recommend_music(request: DiaryRequest, db: Session = Depends(get_db), 
     track_ids = []
     
     # Hybrid Step A: Generate Candidate List using Spotify API
-    async with httpx.AsyncClient() as client:
-        spotify_token = None
-        if user and user.spotify_access_token:
-            spotify_token = user.spotify_access_token
-        else:
-            # Fallback to Client Credentials flow if they only have YouTube linked
-            auth_str = f"{SPOTIFY_CLIENT_ID}:{SPOTIFY_CLIENT_SECRET}"
-            b64_auth = base64.b64encode(auth_str.encode()).decode()
-            token_res = await client.post("https://accounts.spotify.com/api/token", 
-                                          data={"grant_type": "client_credentials"},
-                                          headers={"Authorization": f"Basic {b64_auth}", "Content-Type": "application/x-www-form-urlencoded"})
-            if token_res.status_code == 200:
-                spotify_token = token_res.json().get("access_token")
-
-        if spotify_token:
-            fav_artists = json.loads(user.favorite_artists_json) if user and user.favorite_artists_json else []
-            headers = {"Authorization": f"Bearer {spotify_token}"}
+    spotify_token = await get_spotify_token(user)
+    
+    if spotify_token:
+        fav_artists = json.loads(user.favorite_artists_json) if user and user.favorite_artists_json else []
+        fav_genres = json.loads(user.favorite_genres_json) if user and user.favorite_genres_json else []
+        headers = {"Authorization": f"Bearer {spotify_token}"}
+        
+        async with httpx.AsyncClient() as client:
+            print(f"[RECOMMEND] Generating candidate list using Search API")
             
-            # Gather up to 150 track IDs by searching Spotify for the user's top artists
             artists_to_search = fav_artists[:5]
-            print(f"[RECOMMEND] Generating candidate list using artists: {artists_to_search}")
-            
             for artist in artists_to_search:
                 try:
                     res = await client.get(
                         "https://api.spotify.com/v1/search", 
-                        params={"q": f'artist:"{artist}"', "type": "track", "limit": 25},
+                        params={"q": f'artist:"{artist}"', "type": "track", "limit": 20},
                         headers=headers
                     )
                     if res.status_code == 200:
                         items = res.json().get("tracks", {}).get("items", [])
-                        found_ids = [t["id"] for t in items]
-                        track_ids.extend(found_ids)
-                        print(f"  - Found {len(found_ids)} candidate tracks for '{artist}'")
+                        track_ids.extend([t["id"] for t in items])
                 except Exception as e:
-                    print(f"Error fetching from Spotify: {e}")
+                    print(f"Error fetching from Spotify for artist '{artist}': {e}")
+                    
+            genres_to_search = fav_genres[:3]
+            if not artists_to_search and not genres_to_search:
+                genres_to_search = ["pop", "chill"]
+                
+            for genre in genres_to_search:
+                try:
+                    res = await client.get(
+                        "https://api.spotify.com/v1/search", 
+                        params={"q": f'genre:"{genre}"', "type": "track", "limit": 20},
+                        headers=headers
+                    )
+                    if res.status_code == 200:
+                        items = res.json().get("tracks", {}).get("items", [])
+                        track_ids.extend([t["id"] for t in items])
+                except Exception as e:
+                    print(f"Error fetching from Spotify for genre '{genre}': {e}")
+                    
+            print(f"  - Found {len(track_ids)} candidate tracks via Search API")
                     
     # Hybrid Step B: Query local DuckDB 100M Dataset
     db_path = "spotify_features.db"
@@ -645,7 +615,7 @@ async def recommend_music(request: DiaryRequest, db: Session = Depends(get_db), 
             id_list_str = ",".join([f"'{tid}'" for tid in track_ids])
             query += f" AND id IN ({id_list_str})"
             
-        query += " LIMIT 5"
+        query += " ORDER BY popularity DESC LIMIT 5"
         
         print(f"[DEBUG] Running DuckDB Query with track filter: {bool(track_ids)}")
         res_df = con.execute(query).df()
@@ -660,6 +630,7 @@ async def recommend_music(request: DiaryRequest, db: Session = Depends(get_db), 
                   AND energy BETWEEN {min_e} AND {max_e}
                   AND danceability BETWEEN {min_d} AND {max_d}
                   AND liveness BETWEEN {min_l} AND {max_l}
+                ORDER BY popularity DESC
                 LIMIT 5
             """
             res_df = con.execute(fallback_query).df()

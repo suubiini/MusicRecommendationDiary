@@ -1,4 +1,4 @@
-from sqlalchemy import create_engine, Column, String, Integer, DateTime
+from sqlalchemy import create_engine, Column, String, Integer, DateTime, Float
 from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.orm import sessionmaker
 import datetime
@@ -19,7 +19,7 @@ class User(Base):
     password_hash = Column(String, nullable=True)
     favorite_artists_json = Column(String, default="[]")
     favorite_genres_json = Column(String, default="[]")
-    default_tags_json = Column(String, default="[]") # ["k-pop", "korean"]
+    default_tags_json = Column(String, default="[]") 
     spotify_access_token = Column(String, nullable=True)
     spotify_refresh_token = Column(String, nullable=True)
     youtube_access_token = Column(String, nullable=True)
@@ -40,8 +40,23 @@ class ListeningHistory(Base):
     track_artist = Column(String)
     track_url = Column(String)
     duration = Column(Integer, default=0)
-    emotion_state = Column(String) # "Sadness"
-    action = Column(String) # "liked", "completed", "skipped"
+    emotion_state = Column(String) 
+    action = Column(String) 
+    timestamp = Column(DateTime, default=datetime.datetime.utcnow)
+
+class UserTrackCache(Base):
+    __tablename__ = "user_track_cache"
+    
+    id = Column(Integer, primary_key=True, index=True, autoincrement=True)
+    user_id = Column(String, index=True)
+    track_id = Column(String, index=True) # Spotify ID
+    track_title = Column(String)
+    track_artist = Column(String) # Captured from Spotify API during sync
+    valence = Column(Float)
+    energy = Column(Float)
+    danceability = Column(Float)
+    liveness = Column(Float)
+    popularity = Column(Integer)
     timestamp = Column(DateTime, default=datetime.datetime.utcnow)
 
 Base.metadata.create_all(bind=engine)

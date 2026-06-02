@@ -22,7 +22,7 @@ def setup_database(test_mode=False, local_dir=None):
         print("TEST MODE: Downloading only the first 50,000 rows for testing...")
         query = """
         CREATE TABLE tracks AS 
-        SELECT id, name, valence, energy, danceability, liveness 
+        SELECT id, name, popularity, valence, energy, danceability, liveness 
         FROM 'hf://datasets/ozefe/spotify_audio_features/data/spotify_audio_features_0.parquet'
         LIMIT 50000
         """
@@ -32,7 +32,7 @@ def setup_database(test_mode=False, local_dir=None):
         print(f"LOCAL MODE: Loading all rows from local directory '{safe_dir}' (this is very fast!)...")
         query = f"""
         CREATE TABLE tracks AS 
-        SELECT id, name, valence, energy, danceability, liveness 
+        SELECT id, name, popularity, valence, energy, danceability, liveness 
         FROM '{safe_dir}/*.parquet'
         """
     else:
@@ -40,7 +40,7 @@ def setup_database(test_mode=False, local_dir=None):
         # Ensure we only select the columns we need to save disk space
         query = """
         CREATE TABLE tracks AS 
-        SELECT id, name, valence, energy, danceability, liveness 
+        SELECT id, name, popularity, valence, energy, danceability, liveness 
         FROM 'hf://datasets/ozefe/spotify_audio_features/data/*.parquet'
         """
         

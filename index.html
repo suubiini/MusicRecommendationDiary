@@ -58,13 +58,15 @@
         <button type="button" id="youtubeBtn" class="youtube-btn" onclick="loginYoutube()" style="margin-top: 10px;">🎵 YouTube Music 연동</button>
 
         <label>🎤 좋아하는 아티스트</label>
-        <span class="help-text">쉼표(,)로 구분해서 적어주세요 (예: IU, Radiohead, 뉴진스)</span>
-        <input type="text" id="favArtists" placeholder="아티스트 입력" list="artistSuggestions" oninput="searchArtists()">
+        <span class="help-text">최대한 많은 아티스트를 적어주세요! (입력 후 Enter) (예: IU, The Weeknd)</span>
+        <div class="pill-container" id="artistPills"></div>
+        <input type="text" id="favArtists" placeholder="아티스트 입력 후 Enter" list="artistSuggestions" oninput="searchArtists()" onkeydown="handlePillInput(event, 'artist')">
         <datalist id="artistSuggestions"></datalist>
 
         <label>🎸 좋아하는 장르</label>
-        <span class="help-text">쉼표(,)로 구분해서 적어주세요 (예: Pop, Indie, R&B)</span>
-        <input type="text" id="favGenres" placeholder="장르 입력" list="genreSuggestions" oninput="searchGenres()">
+        <span class="help-text">최대한 다양한 장르를 적어주세요! (입력 후 Enter) (예: pop, hip-hop)</span>
+        <div class="pill-container" id="genrePills"></div>
+        <input type="text" id="favGenres" placeholder="장르 입력 후 Enter" list="genreSuggestions" oninput="searchGenres()" onkeydown="handlePillInput(event, 'genre')">
         <datalist id="genreSuggestions"></datalist>
 
         <button type="button" onclick="saveOnboarding()">저장하고 일기 쓰기 ➡️</button>
@@ -162,14 +164,66 @@
 
                     // Pre-fill fields if they have data
                     if (data.favorite_artists && data.favorite_artists.length > 0) {
-                        document.getElementById('favArtists').value = data.favorite_artists.join(', ');
+                        data.favorite_artists.forEach(a => addPill('artist', a));
                     }
                     if (data.favorite_genres && data.favorite_genres.length > 0) {
-                        document.getElementById('favGenres').value = data.favorite_genres.join(', ');
+                        data.favorite_genres.forEach(g => addPill('genre', g));
                     }
                 }
             } catch (e) {
                 console.error("Failed to load user profile", e);
+            }
+        }
+
+        let selectedArtists = [];
+        let selectedGenres = [];
+
+        function addPill(type, value) {
+            value = value.trim();
+            if (!value) return;
+            
+            const list = type === 'artist' ? selectedArtists : selectedGenres;
+            const container = document.getElementById(type === 'artist' ? 'artistPills' : 'genrePills');
+            const input = document.getElementById(type === 'artist' ? 'favArtists' : 'favGenres');
+            
+            if (list.includes(value)) {
+                input.value = '';
+                return;
+            }
+            
+            list.push(value);
+            
+            const pill = document.createElement('div');
+            pill.className = 'pill';
+            pill.innerHTML = `${value} <span onclick="removePill('${type}', '${value}')">&times;</span>`;
+            
+            container.appendChild(pill);
+            input.value = '';
+        }
+
+        function removePill(type, value) {
+            const list = type === 'artist' ? selectedArtists : selectedGenres;
+            const container = document.getElementById(type === 'artist' ? 'artistPills' : 'genrePills');
+            
+            const index = list.indexOf(value);
+            if (index > -1) {
+                list.splice(index, 1);
+            }
+            
+            // Re-render pills
+            container.innerHTML = '';
+            list.forEach(v => {
+                const pill = document.createElement('div');
+                pill.className = 'pill';
+                pill.innerHTML = `${v} <span onclick="removePill('${type}', '${v}')">&times;</span>`;
+                container.appendChild(pill);
+            });
+        }
+
+        function handlePillInput(event, type) {
+            if (event.key === 'Enter') {
+                event.preventDefault();
+                addPill(type, event.target.value);
             }
         }
 
@@ -293,9 +347,7 @@
                 datalist.innerHTML = "";
                 data.artists.forEach(a => {
                     const option = document.createElement('option');
-                    const parts = val.split(',');
-                    parts[parts.length - 1] = " " + a;
-                    option.value = parts.join(',').trim();
+                    option.value = a;
                     datalist.appendChild(option);
                 });
             }, 300);
@@ -315,22 +367,24 @@
                 datalist.innerHTML = "";
                 data.tags.forEach(t => {
                     const option = document.createElement('option');
-                    const parts = val.split(',');
-                    parts[parts.length - 1] = " " + t;
-                    option.value = parts.join(',').trim();
+                    option.value = t;
                     datalist.appendChild(option);
                 });
             }, 300);
         }
 
         async function saveOnboarding() {
-            const artists = document.getElementById('favArtists').value.split(',').map(s => s.trim()).filter(s => s);
-            const genres = document.getElementById('favGenres').value.split(',').map(s => s.trim()).filter(s => s);
+            // Also grab whatever is currently typed in the input
+            const artInput = document.getElementById('favArtists').value;
+            if (artInput) addPill('artist', artInput);
+            
+            const genInput = document.getElementById('favGenres').value;
+            if (genInput) addPill('genre', genInput);
 
             const payload = {
                 user_id: currentUserId,
-                favorite_artists: artists,
-                favorite_genres: genres,
+                favorite_artists: selectedArtists,
+                favorite_genres: selectedGenres,
                 default_tags: []
             };
 
@@ -391,7 +445,10 @@
 
                     if (track.url.includes("spotify.com/track/")) {
                         const trackId = track.url.split("/track/")[1].split("?")[0];
-                        div.innerHTML = `<iframe src="https://open.spotify.com/embed/track/${trackId}?utm_source=generator" width="100%" height="152" frameBorder="0" allowfullscreen="" allow="autoplay; clipboard-write; encrypted-media; fullscreen; picture-in-picture" loading="lazy"></iframe>`;
+                        div.innerHTML = `<iframe src="https://open.spotify.com/embed/track/${trackId}?utm_source=generator" width="100%" height="152" frameBorder="0" allowfullscreen="" allow="autoplay; clipboard-write; encrypted-media; fullscreen; picture-in-picture" loading="lazy"></iframe>
+                        <div style="text-align: right; margin-top: 5px;">
+                            <button style="width: auto; padding: 6px 12px; background: white; border: 1px solid #ccc; border-radius: 12px; font-size: 13px; color: #555; cursor: pointer; margin-right: 5px;" onclick="this.innerHTML='👍 취향에 반영되었습니다!'; this.style.background='#1db954'; this.style.color='white'; this.style.borderColor='#1db954';">👍 이 곡 좋아요</button>
+                        </div>`;
                     } else {
                         div.className = 'card';
                         div.innerHTML = `
