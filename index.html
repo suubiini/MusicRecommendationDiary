@@ -57,14 +57,18 @@
         <label>🎤 좋아하는 아티스트</label>
         <span class="help-text">최대한 많은 아티스트를 적어주세요! (입력 후 Enter) (예: IU, The Weeknd)</span>
         <div class="pill-container" id="artistPills"></div>
-        <input type="text" id="favArtists" placeholder="아티스트 입력 후 Enter" list="artistSuggestions" oninput="searchArtists()" onkeydown="handlePillInput(event, 'artist')">
-        <datalist id="artistSuggestions"></datalist>
+        <div class="autocomplete-wrapper">
+            <input type="text" id="favArtists" placeholder="아티스트 입력 후 Enter" oninput="searchArtists()" onkeydown="handlePillInput(event, 'artist')">
+            <div id="artistSuggestions" class="suggestions hidden"></div>
+        </div>
 
         <label>🎸 좋아하는 장르</label>
         <span class="help-text">최대한 다양한 장르를 적어주세요! (입력 후 Enter) (예: pop, hip-hop)</span>
         <div class="pill-container" id="genrePills"></div>
-        <input type="text" id="favGenres" placeholder="장르 입력 후 Enter" list="genreSuggestions" oninput="searchGenres()" onkeydown="handlePillInput(event, 'genre')">
-        <datalist id="genreSuggestions"></datalist>
+        <div class="autocomplete-wrapper">
+            <input type="text" id="favGenres" placeholder="장르 입력 후 Enter" oninput="searchGenres()" onkeydown="handlePillInput(event, 'genre')">
+            <div id="genreSuggestions" class="suggestions hidden"></div>
+        </div>
 
         <button type="button" onclick="saveOnboarding()">저장하고 일기 쓰기 ➡️</button>
     </div>
@@ -85,6 +89,14 @@
                 <input type="radio" name="intent" value="shift"> 
                 기분 전환하기 (반전)
             </label>
+        </div>
+
+        <div style="margin-top: 25px;">
+            <label for="temperature" style="margin: 0; font-weight: 600; font-size: 0.95rem;">
+                추천 다양성 (Temperature): <span id="tempValue" style="color: #1db954;">0.5</span>
+            </label>
+            <input type="range" id="temperature" name="temperature" min="0.0" max="2.0" step="0.1" value="0.5" style="width: 100%; margin-top: 10px;" oninput="document.getElementById('tempValue').innerText = this.value">
+            <span class="help-text">값이 클수록 대중성이 낮은 숨은 명곡이 추천될 확률이 높아집니다.</span>
         </div>
 
         <button type="button" onclick="getRecommendation()">AI 음악 추천받기 🎵</button>
@@ -255,19 +267,29 @@
             clearTimeout(artistTimeout);
             const val = document.getElementById('favArtists').value;
             const q = val.split(',').pop().trim();
-            if (q.length < 2) return;
+            const suggestions = document.getElementById('artistSuggestions');
+            if (q.length < 2) {
+                suggestions.innerHTML = "";
+                suggestions.classList.add("hidden");
+                return;
+            }
             
             artistTimeout = setTimeout(async () => {
                 const res = await fetchWithAuth(`/api/artists/autocomplete?q=${q}`);
                 if (!res.ok) return;
                 const data = await res.json();
-                const datalist = document.getElementById('artistSuggestions');
-                datalist.innerHTML = "";
-                data.artists.forEach(a => {
-                    const option = document.createElement('option');
-                    option.value = a;
-                    datalist.appendChild(option);
-                });
+                suggestions.innerHTML = "";
+                if (data.artists && data.artists.length > 0) {
+                    suggestions.classList.remove("hidden");
+                    data.artists.forEach(a => {
+                        const div = document.createElement('div');
+                        div.textContent = a;
+                        div.onclick = () => { addPill('artist', a); suggestions.classList.add("hidden"); };
+                        suggestions.appendChild(div);
+                    });
+                } else {
+                    suggestions.classList.add("hidden");
+                }
             }, 300);
         }
 
@@ -275,21 +297,41 @@
             clearTimeout(genreTimeout);
             const val = document.getElementById('favGenres').value;
             const q = val.split(',').pop().trim();
-            if (q.length < 2) return;
+            const suggestions = document.getElementById('genreSuggestions');
+            if (q.length < 2) {
+                suggestions.innerHTML = "";
+                suggestions.classList.add("hidden");
+                return;
+            }
 
             genreTimeout = setTimeout(async () => {
                 const res = await fetchWithAuth(`/api/tags/autocomplete?q=${q}`);
                 if (!res.ok) return;
                 const data = await res.json();
-                const datalist = document.getElementById('genreSuggestions');
-                datalist.innerHTML = "";
-                data.tags.forEach(t => {
-                    const option = document.createElement('option');
-                    option.value = t;
-                    datalist.appendChild(option);
-                });
+                suggestions.innerHTML = "";
+                if (data.tags && data.tags.length > 0) {
+                    suggestions.classList.remove("hidden");
+                    data.tags.forEach(t => {
+                        const div = document.createElement('div');
+                        div.textContent = t;
+                        div.onclick = () => { addPill('genre', t); suggestions.classList.add("hidden"); };
+                        suggestions.appendChild(div);
+                    });
+                } else {
+                    suggestions.classList.add("hidden");
+                }
             }, 300);
         }
+
+        // Hide suggestions when clicking outside
+        document.addEventListener('click', function(e) {
+            if (!e.target.closest('#favArtists') && !e.target.closest('#artistSuggestions')) {
+                document.getElementById('artistSuggestions').classList.add('hidden');
+            }
+            if (!e.target.closest('#favGenres') && !e.target.closest('#genreSuggestions')) {
+                document.getElementById('genreSuggestions').classList.add('hidden');
+            }
+        });
 
         async function saveOnboarding() {
             // Also grab whatever is currently typed in the input
@@ -322,6 +364,7 @@
         async function getRecommendation() {
             const text = document.getElementById('diaryText').value;
             const intent = document.querySelector('input[name="intent"]:checked').value;
+            const temperature = parseFloat(document.getElementById('temperature').value);
 
             if (!text) { alert("일기를 작성해주세요!"); return; }
 
@@ -335,7 +378,8 @@
                     body: JSON.stringify({
                         user_id: currentUserId,
                         text: text,
-                        intent: intent
+                        intent: intent,
+                        temperature: temperature
                     })
                 });
 

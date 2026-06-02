@@ -415,23 +415,27 @@ async def autocomplete_artists(q: str = ""):
     if not q:
         return {"artists": []}
 
-    token = await get_spotify_token()
-    if not token:
-        return {"artists": []}
-
-    async with httpx.AsyncClient() as client:
-        try:
-            res = await client.get(
-                "https://api.spotify.com/v1/search",
-                params={"q": q, "type": "artist", "limit": 10},
-                headers={"Authorization": f"Bearer {token}"}
-            )
-            if res.status_code == 200:
-                data = res.json()
-                matches = [a["name"] for a in data.get("artists", {}).get("items", [])]
-                return {"artists": matches}
-        except Exception as e:
-            print(f"Error searching Spotify artists: {e}")
+    try:
+        def fetch():
+            import spotapi
+            p = spotapi.Public()
+            # artist_search returns a generator, next() gets the first page of results
+            results = next(p.artist_search(q), [])
+            matches = []
+            for item in results:
+                try:
+                    name = item['data']['profile']['name']
+                    if name and name not in matches:
+                        matches.append(name)
+                except (KeyError, TypeError):
+                    continue
+            return matches[:10]
+            
+        loop = asyncio.get_event_loop()
+        matches = await loop.run_in_executor(None, fetch)
+        return {"artists": matches}
+    except Exception as e:
+        print(f"Error searching spotapi artists: {e}")
     return {"artists": []}
 
 
@@ -488,103 +492,115 @@ async def build_user_track_cache(user_id: str, fav_artists: list[str], db: Sessi
     # Collect all tracks: {spotify_id: {title, artist}}
     all_tracks = {}  
 
-    async with httpx.AsyncClient(timeout=15.0) as client:
-        # Step 1: Get tracks for each artist from Spotify
-        for artist_name in fav_artists:
-            print(f"\n  [SPOTIFY] Searching tracks for artist: '{artist_name}'")
-            
-            try:
-                # Step A: Find the artist ID
-                artist_search = await client.get(
-                    "https://api.spotify.com/v1/search",
-                    params={"q": artist_name, "type": "artist", "limit": 1},
-                    headers=headers
-                )
-                if artist_search.status_code != 200:
-                    print(f"    [SPOTIFY] Artist search failed: {artist_search.status_code} - {artist_search.text[:200]}")
+    # Helper functions to use spotapi for cache building
+    async def get_spotapi_artist_info(artist_name):
+        def fetch():
+            import spotapi
+            p = spotapi.Public()
+            results = next(p.artist_search(artist_name), [])
+            for item in results:
+                try:
+                    name = item['data']['profile']['name']
+                    uri = item['data']['uri']
+                    artist_id = uri.split(':')[-1]
+                    return artist_id, name
+                except (KeyError, IndexError, TypeError):
                     continue
-                    
-                artist_items = artist_search.json().get("artists", {}).get("items", [])
-                if not artist_items:
-                    print(f"    [SPOTIFY] No artist found for '{artist_name}'")
-                    continue
-                    
-                artist_id = artist_items[0]["id"]
-                actual_name = artist_items[0]["name"]
-                print(f"    [SPOTIFY] Found artist: '{actual_name}' (ID: {artist_id})")
-                
-                # Step B: Search for tracks by this artist (paginated, max 50 tracks due to API limits)
-                for offset in range(0, 50, 10):
-                    search_res = await client.get(
-                        "https://api.spotify.com/v1/search",
-                        params={"q": actual_name, "type": "track", "limit": 10, "offset": offset, "market": "US"},
-                        headers=headers
-                    )
-                    if search_res.status_code == 200:
-                        items = search_res.json().get("tracks", {}).get("items", [])
-                        if not items:
-                            break
-                        added = 0
-                        for t in items:
-                            # Only keep tracks where the artist is actually in the track's artist list
-                            t_artists = [a["name"].lower() for a in t.get("artists", [])]
-                            if actual_name.lower() in t_artists or artist_name.lower() in t_artists:
-                                track_artist = t["artists"][0]["name"] if t.get("artists") else actual_name
-                                all_tracks[t["id"]] = {"title": t["name"], "artist": track_artist}
-                                added += 1
-                        print(f"    [SPOTIFY] Search page offset={offset}: {len(items)} results, {added} matched artist")
-                        if len(items) < 10:
-                            break
-                    else:
-                        print(f"    [SPOTIFY] Search failed at offset={offset}: {search_res.status_code} - {search_res.text[:200]}")
-                        break
-                    await asyncio.sleep(0.05)
-                
-                print(f"    [SPOTIFY] Total tracks collected so far: {len(all_tracks)}")
-                
-            except Exception as e:
-                print(f"    [SPOTIFY] Error processing artist '{artist_name}': {e}")
-                continue
+            return None, None
+        loop = asyncio.get_event_loop()
+        return await loop.run_in_executor(None, fetch)
 
-        # Step 2: Expand with Last.fm similar tracks
-        print(f"\n  [LASTFM] Expanding list with similar tracks...")
-        # Pick a sample of tracks to get similars for (max 10 to avoid too many API calls)
-        sample_tracks = list(all_tracks.items())[:10]
-        similar_names = []  # (artist, title) pairs to search on Spotify later
-        
-        for track_id, track_info in sample_tracks:
-            similar = await fetch_lastfm_similar_tracks(track_info["artist"], track_info["title"], limit=10)
-            if similar:
-                print(f"    [LASTFM] Found {len(similar)} similar tracks for '{track_info['artist']} - {track_info['title']}'")
-                for s in similar:
-                    s_name = s.get("name", "")
-                    s_artist = s.get("artist", {}).get("name", "") if isinstance(s.get("artist"), dict) else str(s.get("artist", ""))
-                    if s_name and s_artist:
-                        similar_names.append((s_artist, s_name))
-            await asyncio.sleep(0.1)  # rate limit
-        
-        print(f"    [LASTFM] Total similar tracks to look up: {len(similar_names)}")
-        
-        # Search Spotify for the similar tracks to get their IDs
-        for s_artist, s_title in similar_names[:30]:  # limit to 30 lookups
+    async def get_spotapi_artist_tracks(actual_name, original_name):
+        def fetch():
+            import spotapi
+            p = spotapi.Public()
+            results = next(p.song_search(actual_name), [])
+            tracks = []
+            for item in results:
+                try:
+                    data = item['item']['data']
+                    t_id = data['id']
+                    t_name = data['name']
+                    t_artist = data['artists']['items'][0]['profile']['name']
+                    t_artists_all = [a['profile']['name'].lower() for a in data['artists']['items']]
+                    if actual_name.lower() in t_artists_all or original_name.lower() in t_artists_all:
+                        tracks.append({"id": t_id, "title": t_name, "artist": t_artist})
+                except (KeyError, IndexError, TypeError):
+                    pass
+            return tracks[:50]
+        loop = asyncio.get_event_loop()
+        return await loop.run_in_executor(None, fetch)
+
+    async def get_spotapi_track(s_title, s_artist):
+        def fetch():
+            import spotapi
+            p = spotapi.Public()
+            results = next(p.song_search(f"{s_title} {s_artist}"), [])
+            for item in results:
+                try:
+                    data = item['item']['data']
+                    t_id = data['id']
+                    t_name = data['name']
+                    t_artist = data['artists']['items'][0]['profile']['name']
+                    return {"id": t_id, "title": t_name, "artist": t_artist}
+                except (KeyError, IndexError, TypeError):
+                    continue
+            return None
+        loop = asyncio.get_event_loop()
+        return await loop.run_in_executor(None, fetch)
+
+    # Step 1: Get tracks for each artist from Spotify using spotapi
+    for artist_name in fav_artists:
+        print(f"\n  [SPOTIFY] Searching tracks for artist: '{artist_name}'")
+        try:
+            artist_id, actual_name = await get_spotapi_artist_info(artist_name)
+            if not artist_id:
+                print(f"    [SPOTIFY] No artist found for '{artist_name}'")
+                continue
+                
+            print(f"    [SPOTIFY] Found artist: '{actual_name}' (ID: {artist_id})")
+            
+            tracks = await get_spotapi_artist_tracks(actual_name, artist_name)
+            added = 0
+            for t in tracks:
+                all_tracks[t["id"]] = {"title": t["title"], "artist": t["artist"]}
+                added += 1
+            
+            print(f"    [SPOTIFY] Search complete: {len(tracks)} results, {added} matched artist")
+            print(f"    [SPOTIFY] Total tracks collected so far: {len(all_tracks)}")
+            
+        except Exception as e:
+            print(f"    [SPOTIFY] Error processing artist '{artist_name}': {e}")
+            continue
+
+    # Step 2: Expand with Last.fm similar tracks
+    print(f"\n  [LASTFM] Expanding list with similar tracks...")
+    sample_tracks = list(all_tracks.items())[:10]
+    similar_names = []
+    
+    for track_id, track_info in sample_tracks:
+        similar = await fetch_lastfm_similar_tracks(track_info["artist"], track_info["title"], limit=10)
+        if similar:
+            print(f"    [LASTFM] Found {len(similar)} similar tracks for '{track_info['artist']} - {track_info['title']}'")
+            for s in similar:
+                s_name = s.get("name", "")
+                s_artist = s.get("artist", {}).get("name", "") if isinstance(s.get("artist"), dict) else str(s.get("artist", ""))
+                if s_name and s_artist:
+                    similar_names.append((s_artist, s_name))
+        await asyncio.sleep(0.1)
+    
+    print(f"    [LASTFM] Total similar tracks to look up: {len(similar_names)}")
+    
+    # Search Spotify for the similar tracks to get their IDs
+    # Only fetch similar tracks from Spotify if we don't have enough tracks from the artist (save API limits)
+    if len(all_tracks) < 100:
+        for s_artist, s_title in similar_names[:10]:
             try:
-                res = await client.get(
-                    "https://api.spotify.com/v1/search",
-                    params={"q": f"{s_title} {s_artist}", "type": "track", "limit": 1},
-                    headers=headers
-                )
-                if res.status_code == 200:
-                    items = res.json().get("tracks", {}).get("items", [])
-                    if items:
-                        t = items[0]
-                        track_artist = t["artists"][0]["name"] if t.get("artists") else s_artist
-                        all_tracks[t["id"]] = {
-                            "title": t["name"],
-                            "artist": track_artist
-                        }
-                await asyncio.sleep(0.05)
+                t = await get_spotapi_track(s_title, s_artist)
+                if t:
+                    all_tracks[t["id"]] = {"title": t["title"], "artist": t["artist"]}
             except Exception as e:
-                pass  # silently skip failed lookups
+                pass
     
     print(f"\n  [TOTAL] Collected {len(all_tracks)} unique tracks before DuckDB lookup")
     
@@ -782,13 +798,18 @@ async def recommend_music(request: DiaryRequest, db: Session = Depends(get_db), 
 
         if cache_count > 0:
             # Query the per-user cache with valence/energy filter
-            filtered = db.query(UserTrackCache).filter(
+            base_query = db.query(UserTrackCache).filter(
                 UserTrackCache.user_id == user.user_id,
                 UserTrackCache.valence >= min_v,
                 UserTrackCache.valence <= max_v,
                 UserTrackCache.energy >= min_e,
                 UserTrackCache.energy <= max_e,
-            ).order_by(UserTrackCache.popularity.desc()).limit(20).all()
+            )
+            
+            if request.temperature <= 0.5:
+                filtered = base_query.order_by(UserTrackCache.popularity.desc()).limit(20).all()
+            else:
+                filtered = base_query.all()
 
             print(f"[RECOMMEND] Exact filter matched {len(filtered)} tracks from user cache")
 
@@ -856,17 +877,22 @@ async def recommend_music(request: DiaryRequest, db: Session = Depends(get_db), 
                 if request.temperature > 1.0:
                     pop_filter_high = ""
                     pop_filter_mid = ""
+                    order_by = "ORDER BY RANDOM()"
+                elif request.temperature > 0.5:
+                    pop_filter_high = "AND popularity > 30"
+                    pop_filter_mid = "AND popularity > 10"
+                    order_by = "ORDER BY RANDOM()"
                 else:
                     pop_filter_high = "AND popularity > 30"
                     pop_filter_mid = "AND popularity > 10"
+                    order_by = "ORDER BY popularity DESC"
                 pop_filter_none = ""
-                order_by = "ORDER BY popularity DESC"
             else:
                 select_cols = "id, name, valence, energy"
                 pop_filter_high = ""
                 pop_filter_mid = ""
                 pop_filter_none = ""
-                order_by = ""
+                order_by = "ORDER BY RANDOM()" if request.temperature > 0.5 else ""
 
             # Fetch a larger pool for better sampling
             limit_count = 200 if request.temperature > 0.5 else 50
