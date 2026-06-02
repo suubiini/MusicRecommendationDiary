@@ -52,10 +52,7 @@
     <!-- 1. 프로필 설정 (온보딩) -->
     <div id="onboardingSection" class="card hidden">
         <h2>👋 환영합니다! 프로필 설정</h2>
-        <p style="font-size: 0.9rem; color: #555;">더 정확하고 취향에 맞는 음악을 추천하기 위해 프로필을 작성해주세요.</p>
-
-        <button type="button" id="spotifyBtn" class="spotify-btn" onclick="loginSpotify()">🎧 Spotify 연동 (추천)</button>
-        <button type="button" id="youtubeBtn" class="youtube-btn" onclick="loginYoutube()" style="margin-top: 10px;">🎵 YouTube Music 연동</button>
+        <p style="font-size: 0.9rem; color: #555;">더 정확하고 취향에 맞는 음악을 추천하기 위해 좋아하는 아티스트와 장르를 많이 입력해주세요.<br>많이 입력할수록 추천 정확도가 올라갑니다! 🎯</p>
 
         <label>🎤 좋아하는 아티스트</label>
         <span class="help-text">최대한 많은 아티스트를 적어주세요! (입력 후 Enter) (예: IU, The Weeknd)</span>
@@ -105,31 +102,9 @@
         <button type="button" onclick="resetDiary()" style="background: #555;">새로운 일기 쓰기 ✍️</button>
     </div>
 
-    <div id="deviceModal" style="display:none; position:fixed; top:50%; left:50%; transform:translate(-50%, -50%); background:white; padding:30px; border-radius:10px; box-shadow:0 10px 25px rgba(0,0,0,0.5); z-index:1000; text-align:center;">
-        <h3 style="color:#cc0000;">YouTube Music 연동</h3>
-        <p>아래 코드를 복사한 뒤, 링크를 클릭하여 입력해주세요.</p>
-        <h1 id="deviceCode" style="letter-spacing: 2px; color:#333; margin: 20px 0; user-select: all; font-family: monospace;">ABCD-EFGH</h1>
-        <a id="deviceUrl" href="#" target="_blank" style="color:#0066cc; text-decoration:none; font-weight:bold;">google.com/device</a>
-        <p style="font-size:12px; color:#666; margin-top:20px;">인증이 완료될 때까지 이 창을 닫지 마세요. 자동 완료됩니다.</p>
-        <button onclick="document.getElementById('deviceModal').style.display='none'" style="margin-top:10px; background:#eee; color:#333; border:none; padding:8px 16px; border-radius:5px; cursor:pointer;">취소</button>
-    </div>
+
 
     <script>
-        // Enforce localhost for OAuth compatibility
-        if (window.location.hostname === '127.0.0.1') {
-            window.location.href = window.location.href.replace('127.0.0.1', 'localhost');
-        }
-
-        // Check for oauth success params in URL
-        const urlParams = new URLSearchParams(window.location.search);
-        if (urlParams.get('spotify_linked') === 'true') {
-            alert("Spotify 계정이 성공적으로 연동되었습니다!");
-            window.history.replaceState({}, document.title, "/");
-        }
-        if (urlParams.get('youtube_linked') === 'true') {
-            alert("YouTube Music 계정이 성공적으로 연동되었습니다!");
-            window.history.replaceState({}, document.title, "/");
-        }
 
         let jwtToken = localStorage.getItem('jwt_token');
         let currentUserId = localStorage.getItem('user_id');
@@ -146,21 +121,6 @@
                 const res = await fetchWithAuth('/api/users/me');
                 if (res.ok) {
                     const data = await res.json();
-                    
-                    if (data.spotify_linked) {
-                        const btn = document.getElementById('spotifyBtn');
-                        btn.innerHTML = '🎧 Spotify 연동됨 ✅';
-                        btn.style.background = '#1aa34a';
-                        btn.style.cursor = 'default';
-                        btn.onclick = null;
-                    }
-                    if (data.youtube_linked) {
-                        const btn = document.getElementById('youtubeBtn');
-                        btn.innerHTML = '🎵 YouTube Music 연동됨 ✅';
-                        btn.style.background = '#cc0000';
-                        btn.style.cursor = 'default';
-                        btn.onclick = null;
-                    }
 
                     // Pre-fill fields if they have data
                     if (data.favorite_artists && data.favorite_artists.length > 0) {
@@ -274,49 +234,7 @@
             }
         }
 
-        function loginSpotify() {
-            window.location.href = `/auth/login?user_id=${currentUserId}`;
-        }
 
-        async function loginYoutube() {
-            const res = await fetchWithAuth('/api/auth/youtube/device_code');
-            if (res.ok) {
-                const data = await res.json();
-                
-                // Show modal to user
-                document.getElementById('deviceModal').style.display = 'block';
-                document.getElementById('deviceCode').innerText = data.user_code;
-                document.getElementById('deviceUrl').href = data.verification_url;
-                document.getElementById('deviceUrl').innerText = data.verification_url;
-                
-                // Start polling
-                pollDeviceToken(data.device_code);
-            } else {
-                const errorData = await res.json();
-                alert("YouTube 로그인 에러:\n\n" + (errorData.detail || "알 수 없는 에러"));
-            }
-        }
-        
-        async function pollDeviceToken(deviceCode) {
-            const interval = setInterval(async () => {
-                try {
-                    const res = await fetchWithAuth('/api/auth/youtube/device_token', {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ device_code: deviceCode })
-                    });
-                    
-                    if (res.ok) {
-                        clearInterval(interval);
-                        document.getElementById('deviceModal').style.display = 'none';
-                        alert("YouTube Music 계정이 성공적으로 연동되었습니다! (시청 기록 연동 완료)");
-                        loadUserProfile();
-                    }
-                } catch (e) {
-                    console.log("Polling...");
-                }
-            }, 5000);
-        }
 
         let artistTimeout = null;
         let genreTimeout = null;
