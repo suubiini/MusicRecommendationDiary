@@ -20,6 +20,7 @@ class User(Base):
     favorite_artists_json = Column(String, default="[]")
     favorite_genres_json = Column(String, default="[]")
     default_tags_json = Column(String, default="[]") 
+    cached_artists_json = Column(String, default="[]")
     spotify_access_token = Column(String, nullable=True)
     spotify_refresh_token = Column(String, nullable=True)
     youtube_access_token = Column(String, nullable=True)

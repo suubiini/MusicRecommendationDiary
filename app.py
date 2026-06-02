@@ -646,12 +646,15 @@ async def build_user_track_cache(user_id: str, fav_artists: list[str], db: Sessi
         return
     
     # Step 4: Save to per-user cache (clear old cache first)
-    existing = db.query(UserTrackCache).filter(UserTrackCache.user_id == user_id).count()
-    print(f"  [DB] Existing cache entries: {existing}")
+    existing_records = db.query(UserTrackCache.track_id).filter(UserTrackCache.user_id == user_id).all()
+    existing_ids = set([r[0] for r in existing_records])
+    print(f"  [DB] Existing cache entries: {len(existing_ids)}")
     
-    db.query(UserTrackCache).filter(UserTrackCache.user_id == user_id).delete()
-    
+    added_count = 0
     for t in tracks_with_features:
+        if t["track_id"] in existing_ids:
+            continue
+            
         cache_entry = UserTrackCache(
             user_id=user_id,
             track_id=t["track_id"],
@@ -664,9 +667,10 @@ async def build_user_track_cache(user_id: str, fav_artists: list[str], db: Sessi
             popularity=t["popularity"]
         )
         db.add(cache_entry)
+        added_count += 1
     
     db.commit()
-    print(f"  [DB] Saved {len(tracks_with_features)} tracks to user cache")
+    print(f"  [DB] Saved {added_count} new tracks to user cache")
     print(f"{'='*60}\n")
 
 
@@ -681,11 +685,15 @@ async def recommend_music(request: DiaryRequest, db: Session = Depends(get_db), 
     user = current_user
     fav_artists = json.loads(user.favorite_artists_json) if user.favorite_artists_json else []
     fav_genres = json.loads(user.favorite_genres_json) if user.favorite_genres_json else []
+    cached_artists = json.loads(user.cached_artists_json) if user.cached_artists_json else []
+    
+    new_artists = list(set(fav_artists) - set(cached_artists))
     
     print(f"\n{'='*60}")
     print(f"[RECOMMEND] === New Recommendation Request ===")
     print(f"[RECOMMEND] User: {user.user_id}")
     print(f"[RECOMMEND] Favorite Artists: {fav_artists}")
+    print(f"[RECOMMEND] New Artists to Cache: {new_artists}")
     print(f"[RECOMMEND] Favorite Genres: {fav_genres}")
     print(f"[RECOMMEND] Intent: {request.intent}")
     print(f"[RECOMMEND] Diary text: {request.text[:100]}...")
@@ -726,10 +734,17 @@ async def recommend_music(request: DiaryRequest, db: Session = Depends(get_db), 
         cache_count = db.query(UserTrackCache).filter(UserTrackCache.user_id == user.user_id).count()
         print(f"\n[RECOMMEND] User has {cache_count} tracks in per-user cache")
 
-        if cache_count == 0:
-            # Build the cache now (first time)
-            print("[RECOMMEND] No cache found, building it now...")
-            await build_user_track_cache(user.user_id, fav_artists, db)
+        if cache_count == 0 or new_artists:
+            if cache_count == 0:
+                print("[RECOMMEND] No cache found, building it now...")
+                await build_user_track_cache(user.user_id, fav_artists, db)
+            else:
+                print(f"[RECOMMEND] Expanding cache with new artists: {new_artists}...")
+                await build_user_track_cache(user.user_id, new_artists, db)
+                
+            user.cached_artists_json = json.dumps(list(set(fav_artists)))
+            db.commit()
+            
             cache_count = db.query(UserTrackCache).filter(UserTrackCache.user_id == user.user_id).count()
             print(f"[RECOMMEND] Cache now has {cache_count} tracks")
 
