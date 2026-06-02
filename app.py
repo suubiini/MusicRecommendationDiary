@@ -1,9 +1,9 @@
 # pyrefly: ignore [missing-import]
-from fastapi import FastAPI, HTTPException, Depends, Request
+from fastapi import FastAPI, HTTPException, Depends, Request, UploadFile, File, BackgroundTasks
 from fastapi.responses import FileResponse
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy.orm import Session
-from database import get_db, User, ListeningHistory, UserTrackCache, SessionLocal, Base, engine
+from database import get_db, User, ListeningHistory, UserTrackCache, GlobalTrackCache, ArtistTrackCache, SessionLocal, Base, engine
 import json
 from pydantic import BaseModel
 import httpx
@@ -12,6 +12,8 @@ import asyncio
 from dotenv import load_dotenv
 import uvicorn
 import torch
+import zipfile
+import io
 import torch.nn.functional as F
 from transformers import AutoTokenizer, AutoModelForSequenceClassification
 import random
@@ -395,6 +397,27 @@ async def startup_event():
             except Exception as e:
                 print(f"Error loading top tags: {e}")
 
+async def fetch_top_artists_for_genre(genre: str, limit: int = 20):
+    url = "https://ws.audioscrobbler.com/2.0/"
+    params = {
+        "method": "tag.gettopartists",
+        "tag": genre,
+        "api_key": LASTFM_API_KEY,
+        "format": "json",
+        "limit": limit
+    }
+    headers = {"User-Agent": "DiaryMusicRecommender/1.0"}
+    artists = []
+    async with httpx.AsyncClient(timeout=10.0) as client:
+        try:
+            response = await client.get(url, params=params, headers=headers)
+            response.raise_for_status()
+            data = response.json()
+            if "topartists" in data and "artist" in data["topartists"]:
+                artists = [a["name"] for a in data["topartists"]["artist"]]
+        except Exception as e:
+            print(f"Error fetching top artists for genre '{genre}': {e}")
+    return artists
 
 # ============================================================
 # Autocomplete APIs
@@ -443,15 +466,43 @@ async def autocomplete_artists(q: str = ""):
 # User Onboarding
 # ============================================================
 @app.post("/api/users/onboard")
-def onboard_user(request: OnboardRequest, db: Session = Depends(get_db)):
+async def onboard_user(
+    request: OnboardRequest, 
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db)
+):
     user = db.query(User).filter(User.user_id == request.user_id).first()
     if not user:
         user = User(user_id=request.user_id)
         db.add(user)
 
-    user.set_preferences(request.favorite_artists, request.favorite_genres, request.default_tags)
+    expanded_artists = list(request.favorite_artists) if request.favorite_artists else []
+    
+    # Auto-expand genres into top artists
+    if request.favorite_genres:
+        print(f"\n[ONBOARD] Auto-expanding genres: {request.favorite_genres}")
+        for genre in request.favorite_genres:
+            top_artists = await fetch_top_artists_for_genre(genre, limit=20)
+            print(f"  - Found {len(top_artists)} top artists for '{genre}'")
+            for a in top_artists:
+                if a not in expanded_artists:
+                    expanded_artists.append(a)
+
+    user.set_preferences(expanded_artists, request.favorite_genres, request.default_tags)
     db.commit()
-    return {"message": "User onboarded successfully."}
+    
+    if expanded_artists:
+        # Fetch current cached artists
+        cached_artists = []
+        if user.cached_artists_json:
+            cached_artists = json.loads(user.cached_artists_json)
+        
+        new_artists = list(set(expanded_artists) - set(cached_artists))
+        if new_artists:
+            print(f"[ONBOARD] Automatically starting background cache build for {len(new_artists)} new artists...")
+            background_tasks.add_task(bg_build_cache, user.user_id, new_artists)
+
+    return {"message": "User onboarded successfully. Caching started in background if new artists were added."}
 
 
 @app.post("/api/users/history")
@@ -465,17 +516,87 @@ def save_history(request: HistoryRequest, db: Session = Depends(get_db)):
     db.commit()
     return {"message": "History saved successfully"}
 
+@app.post("/api/users/upload-takeout")
+async def upload_takeout(
+    background_tasks: BackgroundTasks,
+    file: UploadFile = File(...),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    artists_found = set()
+    
+    def process_takeout_json(data):
+        if isinstance(data, list):
+            for item in data:
+                header = item.get("header", "")
+                if header == "YouTube Music":
+                    subtitles = item.get("subtitles", [])
+                    for sub in subtitles:
+                        name = sub.get("name")
+                        if name:
+                            clean_name = name.replace(" - Topic", "").strip()
+                            artists_found.add(clean_name)
+                # Fallback: some YouTube videos might be music, we can skip for now to avoid noisy data
+                elif header == "YouTube" and "subtitles" in item:
+                    # Often format is just channel names
+                    pass
+        elif isinstance(data, dict):
+            pass 
+
+    try:
+        content = await file.read()
+        if file.filename.endswith('.zip'):
+            with zipfile.ZipFile(io.BytesIO(content)) as z:
+                for filename in z.namelist():
+                    if filename.endswith('.json') and ('watch-history.json' in filename or 'subscriptions.json' in filename):
+                        with z.open(filename) as f:
+                            try:
+                                data = json.load(f)
+                                process_takeout_json(data)
+                            except json.JSONDecodeError:
+                                continue
+        elif file.filename.endswith('.json'):
+            data = json.loads(content)
+            process_takeout_json(data)
+            
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Failed to process file: {str(e)}")
+
+    if not artists_found:
+        return {"message": "No music artists found in the uploaded file. Make sure you upload watch-history.json from YouTube Music.", "count": 0}
+        
+    existing_artists = json.loads(current_user.favorite_artists_json) if current_user.favorite_artists_json else []
+    new_artists = list(artists_found - set(existing_artists))
+    
+    if not new_artists:
+        return {"message": "All found artists are already in your profile.", "count": 0}
+        
+    updated_artists = existing_artists + new_artists
+    current_user.favorite_artists_json = json.dumps(updated_artists)
+    db.commit()
+    
+    background_tasks.add_task(bg_build_cache, current_user.user_id, new_artists)
+    
+    return {"message": f"Successfully extracted {len(new_artists)} new artists! Cache is rebuilding in the background.", "count": len(new_artists)}
+
 
 # ============================================================
 # Per-User Track Cache Builder
 # ============================================================
+async def bg_build_cache(user_id: str, new_artists: list[str]):
+    db = SessionLocal()
+    try:
+        await build_user_track_cache(user_id, new_artists, db)
+    finally:
+        db.close()
+
 async def build_user_track_cache(user_id: str, fav_artists: list[str], db: Session):
     """
     For each favorite artist:
       1. Search Spotify for all their tracks (paginated, up to 50 per artist)
       2. For a sample of those tracks, call Last.fm similar tracks to expand the list
       3. Look up all collected track IDs in the 12GB DuckDB dataset to get audio features
-      4. Save everything into the per-user UserTrackCache table
+      4. Save everything into the GlobalTrackCache table
     """
     print(f"\n{'='*60}")
     print(f"[CACHE BUILD] Starting cache build for user '{user_id}'")
@@ -514,20 +635,31 @@ async def build_user_track_cache(user_id: str, fav_artists: list[str], db: Sessi
         def fetch():
             import spotapi
             p = spotapi.Public()
-            results = next(p.song_search(actual_name), [])
             tracks = []
-            for item in results:
-                try:
-                    data = item['item']['data']
-                    t_id = data['id']
-                    t_name = data['name']
-                    t_artist = data['artists']['items'][0]['profile']['name']
-                    t_artists_all = [a['profile']['name'].lower() for a in data['artists']['items']]
-                    if actual_name.lower() in t_artists_all or original_name.lower() in t_artists_all:
-                        tracks.append({"id": t_id, "title": t_name, "artist": t_artist})
-                except (KeyError, IndexError, TypeError):
-                    pass
-            return tracks[:50]
+            pages_fetched = 0
+            
+            try:
+                for page_results in p.song_search(actual_name):
+                    for item in page_results:
+                        try:
+                            data = item['item']['data']
+                            t_id = data['id']
+                            t_name = data['name']
+                            t_artist = data['artists']['items'][0]['profile']['name']
+                            t_artists_all = [a['profile']['name'].lower() for a in data['artists']['items']]
+                            if actual_name.lower() in t_artists_all or original_name.lower() in t_artists_all:
+                                tracks.append({"id": t_id, "title": t_name, "artist": t_artist})
+                        except (KeyError, IndexError, TypeError):
+                            pass
+                    
+                    pages_fetched += 1
+                    # Stop if we found a massive amount of tracks or hit 15 pages (prevents infinite hanging for generic names)
+                    if len(tracks) >= 300 or pages_fetched >= 15:
+                        break
+            except Exception as e:
+                print(f"      [SPOTAPI] Stopped paginating due to error: {e}")
+                
+            return tracks
         loop = asyncio.get_event_loop()
         return await loop.run_in_executor(None, fetch)
 
@@ -549,151 +681,202 @@ async def build_user_track_cache(user_id: str, fav_artists: list[str], db: Sessi
         loop = asyncio.get_event_loop()
         return await loop.run_in_executor(None, fetch)
 
-    # Step 1: Get tracks for each artist from Spotify using spotapi
-    for artist_name in fav_artists:
-        print(f"\n  [SPOTIFY] Searching tracks for artist: '{artist_name}'")
-        try:
-            artist_id, actual_name = await get_spotapi_artist_info(artist_name)
-            if not artist_id:
-                print(f"    [SPOTIFY] No artist found for '{artist_name}'")
-                continue
+    # Check which artists are already cached globally
+    fav_artists_lower = [a.lower() for a in fav_artists]
+    existing_artists_query = db.query(ArtistTrackCache.artist_name_lower).filter(ArtistTrackCache.artist_name_lower.in_(fav_artists_lower)).distinct().all()
+    existing_artists_set = set([r[0] for r in existing_artists_query])
+    
+    artists_to_fetch = [a for a in fav_artists if a.lower() not in existing_artists_set]
+    
+    print(f"\n  [CACHE BUILD] {len(existing_artists_set)} artists already globally cached.")
+    print(f"  [CACHE BUILD] Need to fetch {len(artists_to_fetch)} new artists from Spotify.\n")
+
+    user_obj = db.query(User).filter(User.user_id == user_id).first()
+
+    batch_size = 20
+    for i in range(0, len(artists_to_fetch), batch_size):
+        batch_artists = artists_to_fetch[i:i+batch_size]
+        all_tracks = {}
+        
+        print(f"\n  [BATCH] Processing artists {i+1} to {min(i+batch_size, len(artists_to_fetch))} of {len(artists_to_fetch)}...")
+
+        # Step 1: Get tracks for each artist from Spotify using spotapi
+        for artist_name in batch_artists:
+            print(f"    [SPOTIFY] Searching tracks for artist: '{artist_name}'")
+            try:
+                artist_id, actual_name = await get_spotapi_artist_info(artist_name)
+                if not artist_id:
+                    print(f"      [SPOTIFY] No artist found for '{artist_name}'")
+                    db.add(ArtistTrackCache(artist_name_lower=artist_name.lower(), track_id="NOT_FOUND"))
+                    if user_obj and user_obj.favorite_artists_json:
+                        favs = json.loads(user_obj.favorite_artists_json)
+                        if artist_name in favs:
+                            favs.remove(artist_name)
+                            user_obj.favorite_artists_json = json.dumps(favs)
+                    continue
+                    
+                print(f"      [SPOTIFY] Found artist: '{actual_name}' (ID: {artist_id})")
                 
-            print(f"    [SPOTIFY] Found artist: '{actual_name}' (ID: {artist_id})")
-            
-            tracks = await get_spotapi_artist_tracks(actual_name, artist_name)
-            added = 0
-            for t in tracks:
-                all_tracks[t["id"]] = {"title": t["title"], "artist": t["artist"]}
-                added += 1
-            
-            print(f"    [SPOTIFY] Search complete: {len(tracks)} results, {added} matched artist")
-            print(f"    [SPOTIFY] Total tracks collected so far: {len(all_tracks)}")
-            
-        except Exception as e:
-            print(f"    [SPOTIFY] Error processing artist '{artist_name}': {e}")
+                tracks = await get_spotapi_artist_tracks(actual_name, artist_name)
+                if not tracks:
+                    print(f"      [SPOTIFY] Found 0 tracks for '{actual_name}'")
+                    db.add(ArtistTrackCache(artist_name_lower=artist_name.lower(), track_id="NOT_FOUND"))
+                    if user_obj and user_obj.favorite_artists_json:
+                        favs = json.loads(user_obj.favorite_artists_json)
+                        if artist_name in favs:
+                            favs.remove(artist_name)
+                            user_obj.favorite_artists_json = json.dumps(favs)
+                    continue
+
+                added = 0
+                for t in tracks:
+                    all_tracks[t["id"]] = {"title": t["title"], "artist": t["artist"], "requested_artist": artist_name.lower()}
+                    added += 1
+                
+                print(f"      [SPOTIFY] Search complete: {len(tracks)} results, {added} matched artist")
+                print(f"      [SPOTIFY] Total tracks collected in batch: {len(all_tracks)}")
+                
+            except Exception as e:
+                print(f"      [SPOTIFY] Error processing artist '{artist_name}': {e}")
+                continue
+
+        if not all_tracks:
+            # If no tracks found for entire batch, just commit the NOT_FOUND records and move on
+            db.commit()
             continue
 
-    # Step 2: Expand with Last.fm similar tracks
-    print(f"\n  [LASTFM] Expanding list with similar tracks...")
-    sample_tracks = list(all_tracks.items())[:10]
-    similar_names = []
-    
-    for track_id, track_info in sample_tracks:
-        similar = await fetch_lastfm_similar_tracks(track_info["artist"], track_info["title"], limit=10)
-        if similar:
-            print(f"    [LASTFM] Found {len(similar)} similar tracks for '{track_info['artist']} - {track_info['title']}'")
-            for s in similar:
-                s_name = s.get("name", "")
-                s_artist = s.get("artist", {}).get("name", "") if isinstance(s.get("artist"), dict) else str(s.get("artist", ""))
-                if s_name and s_artist:
-                    similar_names.append((s_artist, s_name))
-        await asyncio.sleep(0.1)
-    
-    print(f"    [LASTFM] Total similar tracks to look up: {len(similar_names)}")
-    
-    # Search Spotify for the similar tracks to get their IDs
-    # Only fetch similar tracks from Spotify if we don't have enough tracks from the artist (save API limits)
-    if len(all_tracks) < 100:
-        for s_artist, s_title in similar_names[:10]:
-            try:
-                t = await get_spotapi_track(s_title, s_artist)
-                if t:
-                    all_tracks[t["id"]] = {"title": t["title"], "artist": t["artist"]}
-            except Exception as e:
-                pass
-    
-    print(f"\n  [TOTAL] Collected {len(all_tracks)} unique tracks before DuckDB lookup")
-    
-    # Step 3: Look up audio features from DuckDB
-    if not all_tracks:
-        print("  [CACHE BUILD] No tracks found, skipping DuckDB lookup")
-        return
-    
-    db_path = "spotify_features.db"
-    tracks_with_features = []
-    
-    try:
-        con = duckdb.connect(db_path, read_only=True)
+        # Step 2: Expand with Last.fm similar tracks (for this batch)
+        print(f"\n    [LASTFM] Expanding list with similar tracks...")
+        sample_tracks = list(all_tracks.items())[:10]
+        similar_names = []
         
-        # Detect which columns exist
-        cols_df = con.execute("DESCRIBE tracks").fetchall()
-        col_names = [c[0] for c in cols_df]
-        has_popularity = "popularity" in col_names
-        print(f"  [DUCKDB] Available columns: {col_names}")
+        for track_id, track_info in sample_tracks:
+            similar = await fetch_lastfm_similar_tracks(track_info["artist"], track_info["title"], limit=10)
+            if similar:
+                print(f"      [LASTFM] Found {len(similar)} similar tracks for '{track_info['artist']} - {track_info['title']}'")
+                for s in similar:
+                    s_name = s.get("name", "")
+                    s_artist = s.get("artist", {}).get("name", "") if isinstance(s.get("artist"), dict) else str(s.get("artist", ""))
+                    if s_name and s_artist:
+                        similar_names.append((s_artist, s_name, track_info["requested_artist"]))
+            await asyncio.sleep(0.1)
         
-        select_cols = "id, name, valence, energy, danceability, liveness"
-        if has_popularity:
-            select_cols = "id, name, popularity, valence, energy, danceability, liveness"
+        print(f"      [LASTFM] Total similar tracks to look up: {len(similar_names)}")
         
-        track_id_list = list(all_tracks.keys())
-        
-        # Query in batches of 500
-        for i in range(0, len(track_id_list), 500):
-            batch = track_id_list[i:i+500]
-            id_list_str = ",".join([f"'{tid}'" for tid in batch])
-            query = f"""
-                SELECT {select_cols}
-                FROM tracks
-                WHERE id IN ({id_list_str})
-            """
-            result = con.execute(query).fetchall()
-            for row in result:
-                if has_popularity:
-                    tracks_with_features.append({
-                        "track_id": row[0],
-                        "title": row[1] or all_tracks.get(row[0], {}).get("title", "Unknown"),
-                        "artist": all_tracks.get(row[0], {}).get("artist", "Unknown"),
-                        "popularity": row[2] or 0,
-                        "valence": row[3],
-                        "energy": row[4],
-                        "danceability": row[5],
-                        "liveness": row[6]
-                    })
-                else:
-                    tracks_with_features.append({
-                        "track_id": row[0],
-                        "title": row[1] or all_tracks.get(row[0], {}).get("title", "Unknown"),
-                        "artist": all_tracks.get(row[0], {}).get("artist", "Unknown"),
-                        "popularity": 0,
-                        "valence": row[2],
-                        "energy": row[3],
-                        "danceability": row[4],
-                        "liveness": row[5]
-                    })
-        
-        con.close()
-        print(f"  [DUCKDB] Found audio features for {len(tracks_with_features)} out of {len(all_tracks)} tracks")
-        
-    except Exception as e:
-        print(f"  [DUCKDB] Error looking up features: {e}")
-        return
+        # Search Spotify for the similar tracks to get their IDs
+        # Only fetch similar tracks from Spotify if we don't have enough tracks from the artist (save API limits)
+        if len(all_tracks) < 100:
+            for s_artist, s_title, requested_artist in similar_names[:10]:
+                try:
+                    t = await get_spotapi_track(s_title, s_artist)
+                    if t:
+                        all_tracks[t["id"]] = {"title": t["title"], "artist": t["artist"], "requested_artist": requested_artist}
+                except Exception as e:
+                    pass
     
-    # Step 4: Save to per-user cache (clear old cache first)
-    existing_records = db.query(UserTrackCache.track_id).filter(UserTrackCache.user_id == user_id).all()
-    existing_ids = set([r[0] for r in existing_records])
-    print(f"  [DB] Existing cache entries: {len(existing_ids)}")
-    
-    added_count = 0
-    for t in tracks_with_features:
-        if t["track_id"] in existing_ids:
-            continue
+        print(f"\n    [TOTAL] Collected {len(all_tracks)} unique tracks in batch before DuckDB lookup")
+        
+        # Step 3: Look up audio features from DuckDB
+        db_path = "spotify_features.db"
+        tracks_with_features = []
+        
+        try:
+            con = duckdb.connect(db_path, read_only=True)
             
-        cache_entry = UserTrackCache(
-            user_id=user_id,
-            track_id=t["track_id"],
-            track_title=t["title"],
-            track_artist=t["artist"],
-            valence=t["valence"],
-            energy=t["energy"],
-            danceability=t["danceability"],
-            liveness=t["liveness"],
-            popularity=t["popularity"]
-        )
-        db.add(cache_entry)
-        added_count += 1
-    
-    db.commit()
-    print(f"  [DB] Saved {added_count} new tracks to user cache")
+            # Detect which columns exist
+            cols_df = con.execute("DESCRIBE tracks").fetchall()
+            col_names = [c[0] for c in cols_df]
+            has_popularity = "popularity" in col_names
+            print(f"    [DUCKDB] Available columns: {col_names}")
+            
+            select_cols = "id, name, valence, energy, danceability, liveness"
+            if has_popularity:
+                select_cols = "id, name, popularity, valence, energy, danceability, liveness"
+            
+            track_id_list = list(all_tracks.keys())
+            
+            # Query in batches of 500
+            for i in range(0, len(track_id_list), 500):
+                batch = track_id_list[i:i+500]
+                id_list_str = ",".join([f"'{tid}'" for tid in batch])
+                query = f"""
+                    SELECT {select_cols}
+                    FROM tracks
+                    WHERE id IN ({id_list_str})
+                """
+                result = con.execute(query).fetchall()
+                for row in result:
+                    if has_popularity:
+                        tracks_with_features.append({
+                            "track_id": row[0],
+                            "title": row[1] or all_tracks.get(row[0], {}).get("title", "Unknown"),
+                            "artist": all_tracks.get(row[0], {}).get("artist", "Unknown"),
+                            "requested_artist": all_tracks.get(row[0], {}).get("requested_artist", "Unknown"),
+                            "popularity": row[2] or 0,
+                            "valence": row[3],
+                            "energy": row[4],
+                            "danceability": row[5],
+                            "liveness": row[6]
+                        })
+                    else:
+                        tracks_with_features.append({
+                            "track_id": row[0],
+                            "title": row[1] or all_tracks.get(row[0], {}).get("title", "Unknown"),
+                            "artist": all_tracks.get(row[0], {}).get("artist", "Unknown"),
+                            "requested_artist": all_tracks.get(row[0], {}).get("requested_artist", "Unknown"),
+                            "popularity": 0,
+                            "valence": row[2],
+                            "energy": row[3],
+                            "danceability": row[4],
+                            "liveness": row[5]
+                        })
+        
+            con.close()
+            print(f"    [DUCKDB] Found audio features for {len(tracks_with_features)} out of {len(all_tracks)} tracks")
+            
+        except Exception as e:
+            print(f"    [DUCKDB] Error looking up features: {e}")
+            continue
+        
+        # Step 4: Save to global cache
+        existing_records = db.query(GlobalTrackCache.track_id).filter(
+            GlobalTrackCache.track_id.in_([t["track_id"] for t in tracks_with_features])
+        ).all()
+        existing_ids = set([r[0] for r in existing_records])
+        print(f"    [DB] Tracks already in global cache: {len(existing_ids)}")
+        
+        added_count = 0
+        added_artist_links = 0
+        for t in tracks_with_features:
+            if t["track_id"] not in existing_ids:
+                cache_entry = GlobalTrackCache(
+                    track_id=t["track_id"],
+                    track_title=t["title"],
+                    track_artist=t["artist"],
+                    valence=t["valence"],
+                    energy=t["energy"],
+                    danceability=t["danceability"],
+                    liveness=t["liveness"],
+                    popularity=t["popularity"]
+                )
+                db.add(cache_entry)
+                existing_ids.add(t["track_id"])
+                added_count += 1
+                
+            # Add to ArtistTrackCache
+            if t.get("requested_artist") != "Unknown":
+                link_entry = ArtistTrackCache(
+                    artist_name_lower=t["requested_artist"],
+                    track_id=t["track_id"]
+                )
+                db.add(link_entry)
+                added_artist_links += 1
+                
+        db.commit()
+        print(f"    [DB] BATCH COMPLETE: Saved {added_count} new tracks to global cache, and {added_artist_links} artist-track links.")
+        print(f"{'-'*60}")
+
+    print(f"\n[CACHE BUILD] Finished cache build for user '{user_id}'")
     print(f"{'='*60}\n")
 
 
@@ -776,52 +959,58 @@ async def recommend_music(request: DiaryRequest, db: Session = Depends(get_db), 
 
     tracks = []
 
-    # Step 2: Try per-user cache first (if they have artists)
+    # Step 2: Try global cache first (for user's favorite artists)
     if fav_artists:
-        # Check if user has a cache
-        cache_count = db.query(UserTrackCache).filter(UserTrackCache.user_id == user.user_id).count()
-        print(f"\n[RECOMMEND] User has {cache_count} tracks in per-user cache")
-
-        if cache_count == 0 or new_artists:
-            if cache_count == 0:
-                print("[RECOMMEND] No cache found, building it now...")
-                await build_user_track_cache(user.user_id, fav_artists, db)
-            else:
-                print(f"[RECOMMEND] Expanding cache with new artists: {new_artists}...")
-                await build_user_track_cache(user.user_id, new_artists, db)
-                
+        if new_artists:
+            print(f"[RECOMMEND] Adding new artists to global cache: {new_artists}...")
+            await build_user_track_cache(user.user_id, new_artists, db)
+            
             user.cached_artists_json = json.dumps(list(set(fav_artists)))
             db.commit()
-            
-            cache_count = db.query(UserTrackCache).filter(UserTrackCache.user_id == user.user_id).count()
-            print(f"[RECOMMEND] Cache now has {cache_count} tracks")
 
-        if cache_count > 0:
-            # Query the per-user cache with valence/energy filter
-            base_query = db.query(UserTrackCache).filter(
-                UserTrackCache.user_id == user.user_id,
-                UserTrackCache.valence >= min_v,
-                UserTrackCache.valence <= max_v,
-                UserTrackCache.energy >= min_e,
-                UserTrackCache.energy <= max_e,
-            )
+        # Query the global cache for the user's favorite artists
+        fav_artists_lower = [a.lower() for a in fav_artists]
+        
+        # Batch the IN clause to avoid SQLite limits if > 900 artists
+        matched_track_ids = set()
+        for i in range(0, len(fav_artists_lower), 900):
+            batch = fav_artists_lower[i:i+900]
+            batch_results = db.query(ArtistTrackCache.track_id).filter(
+                ArtistTrackCache.artist_name_lower.in_(batch)
+            ).all()
+            matched_track_ids.update([r[0] for r in batch_results])
+            
+        all_cached = []
+        if matched_track_ids:
+            track_id_list = list(matched_track_ids)
+            for i in range(0, len(track_id_list), 900):
+                batch = track_id_list[i:i+900]
+                batch_tracks = db.query(GlobalTrackCache).filter(
+                    GlobalTrackCache.track_id.in_(batch)
+                ).all()
+                all_cached.extend(batch_tracks)
+            
+        print(f"\n[RECOMMEND] User has {len(all_cached)} matching tracks in global cache")
+
+        if all_cached:
+            # Filter by valence/energy in memory
+            filtered = [
+                t for t in all_cached 
+                if t.valence is not None and t.energy is not None 
+                and min_v <= t.valence <= max_v 
+                and min_e <= t.energy <= max_e
+            ]
             
             if request.temperature <= 0.5:
-                filtered = base_query.order_by(UserTrackCache.popularity.desc()).limit(20).all()
-            else:
-                filtered = base_query.all()
+                filtered.sort(key=lambda t: -(t.popularity or 0))
+                filtered = filtered[:20]
 
-            print(f"[RECOMMEND] Exact filter matched {len(filtered)} tracks from user cache")
+            print(f"[RECOMMEND] Exact filter matched {len(filtered)} tracks from global cache")
 
             if len(filtered) < 5:
-                # Relax filter: find closest matches by distance to the center of the target range
                 print("[RECOMMEND] Too few results, finding closest matches...")
                 center_v = (min_v + max_v) / 2
                 center_e = (min_e + max_e) / 2
-
-                all_cached = db.query(UserTrackCache).filter(
-                    UserTrackCache.user_id == user.user_id
-                ).all()
 
                 # Sort by distance to the center of the target valence/energy range
                 all_cached.sort(key=lambda t: (

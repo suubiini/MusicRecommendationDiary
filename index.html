@@ -54,6 +54,17 @@
         <h2>👋 환영합니다! 프로필 설정</h2>
         <p style="font-size: 0.9rem; color: #555;">더 정확하고 취향에 맞는 음악을 추천하기 위해 좋아하는 아티스트와 장르를 많이 입력해주세요.<br>많이 입력할수록 추천 정확도가 올라갑니다! 🎯</p>
 
+        <!-- Google Takeout Upload -->
+        <div style="background: #2a2a2a; border-radius: 8px; padding: 15px; margin-bottom: 20px;">
+            <label style="margin-bottom: 5px; font-weight: 600;">📁 Google Takeout 자동 등록 (YouTube Music)</label>
+            <p style="font-size: 0.85rem; color: #b3b3b3; margin-bottom: 10px;">YouTube Music 시청 기록을 (watch-history.json) 업로드하면 아티스트를 자동으로 추출해 추가합니다.</p>
+            <div style="display: flex; gap: 10px; align-items: center;">
+                <input type="file" id="takeoutFile" accept=".json,.zip" style="flex: 1; padding: 5px; border: 1px solid #444; border-radius: 4px; color: #fff;">
+                <button type="button" onclick="uploadTakeout()" style="margin: 0; padding: 8px 15px; background: #1db954; font-size: 0.9rem;">추출하기</button>
+            </div>
+            <p id="takeoutStatus" style="font-size: 0.85rem; color: #1db954; margin-top: 10px; display: none;"></p>
+        </div>
+
         <label>🎤 좋아하는 아티스트</label>
         <span class="help-text">최대한 많은 아티스트를 적어주세요! (입력 후 Enter) (예: IU, The Weeknd)</span>
         <div class="pill-container" id="artistPills"></div>
@@ -332,6 +343,44 @@
                 document.getElementById('genreSuggestions').classList.add('hidden');
             }
         });
+
+        async function uploadTakeout() {
+            const fileInput = document.getElementById('takeoutFile');
+            const statusEl = document.getElementById('takeoutStatus');
+            if (!fileInput.files || fileInput.files.length === 0) {
+                alert("업로드할 파일을 선택해주세요.");
+                return;
+            }
+
+            const file = fileInput.files[0];
+            const formData = new FormData();
+            formData.append('file', file);
+
+            statusEl.style.display = 'block';
+            statusEl.style.color = '#fff';
+            statusEl.innerText = "파일을 업로드하고 분석 중입니다... ⏳";
+
+            try {
+                const res = await fetchWithAuth('/api/users/upload-takeout', {
+                    method: 'POST',
+                    body: formData // do not set Content-Type header manually when using FormData
+                });
+
+                const data = await res.json();
+                if (res.ok) {
+                    statusEl.style.color = '#1db954';
+                    statusEl.innerText = data.message;
+                    // Reload profile to show new artists
+                    setTimeout(loadUserProfile, 1000);
+                } else {
+                    statusEl.style.color = '#e22134';
+                    statusEl.innerText = "에러: " + (data.detail || data.message);
+                }
+            } catch (e) {
+                statusEl.style.color = '#e22134';
+                statusEl.innerText = "업로드 중 오류가 발생했습니다.";
+            }
+        }
 
         async function saveOnboarding() {
             // Also grab whatever is currently typed in the input

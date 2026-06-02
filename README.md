@@ -1,137 +1,85 @@
 # 🎵 AI Diary Music Recommender
 
-Welcome to the backend repository for the AI Diary Music Recommender! This application uses a fine-tuned Korean NLP model (KcELECTRA) to analyze the emotional state of a user's diary entry and curates a customized playlist using the Last.fm API. 
+Welcome to the **AI Diary Music Recommender**! This application is a highly advanced, self-hosted music recommendation engine. It combines state-of-the-art NLP emotion analysis with a massive local DuckDB audio feature dataset and asynchronous global caching to give users personalized music recommendations based on their diary entries and favorite artists.
 
 ---
 
-## 🧠 How the Recommendation Logic Works
+## 🧠 How the Recommendation Algorithm Works (In Detail)
 
-Our music recommendation is not just a simple "happy text = happy song" matching engine. It uses a **Two-Step Cognitive Model** combined with **User Intent**.
+The engine goes far beyond simple genre matching. It uses a sophisticated **Hybrid Pipeline** combining user preferences, NLP emotion classification, Spotify Audio Features, and temperature-based probability distributions.
 
-### Step 1: Emotion Classification (AI Model)
-When a user submits a diary entry, the text is passed through our INT8-quantized KcELECTRA model. The model calculates probabilities and categorizes the text into one of **6 core emotions** (based on the AI Hub Korean Emotion Corpus):
-* `기쁨` (Joy)
-* `당황` (Embarrassment / Flustered)
-* `분노` (Anger)
-* `불안` (Anxiety)
-* `상처` (Hurt)
-* `슬픔` (Sadness)
+### Phase 1: The Global Background Cache (Bootstrapping)
+To provide instant recommendations without hitting API rate limits, the system pre-caches tracks in the background using a highly optimized pipeline:
+1. **Source Discovery**: Users provide their music taste by linking their Spotify/YouTube accounts, uploading a Google Takeout history file, or simply typing in their favorite genres/artists.
+2. **Auto-Expansion**: If a user inputs a genre (e.g., "Kpop"), the server automatically queries Last.fm to resolve it into the top 20 most popular artists for that genre.
+3. **Spotify Scraping**: A background worker uses unofficial Spotify endpoints (`spotapi`) to fetch up to 300 tracks for every newly discovered artist. 
+4. **Deep Cuts (Last.fm)**: A sample of these tracks is sent to Last.fm to find "Similar Tracks", injecting variety and deep cuts into the pool.
+5. **Local Audio Feature Enrichment**: The thousands of collected track IDs are batched and queried against a massive **local 12GB DuckDB database** (`spotify_features.db`) to extract precise mathematical audio features: `Valence` (Positivity), `Energy`, and `Popularity`.
+6. **Global Deduplication**: The enriched tracks are saved into a unified `GlobalTrackCache` SQLite database, ensuring that if multiple users love the same popular artist, the server only ever queries and stores the heavy audio feature data once.
 
-### Step 2: The "Intent" Layer (The Steering Wheel)
-Instead of forcing a mood on the user, we ask them for their **Intent**:
-1. **Match (`"match"`)**: The user wants to dive deep and sit with their current feeling.
-2. **Shift (`"shift"`)**: The user wants to change their energy and transition to a better/different state.
+### Phase 2: NLP Emotion Analysis
+When a user submits a diary entry, the text is processed by a local INT8-quantized **KcELECTRA** NLP model. 
+- The AI calculates probabilities and categorizes the text into one of **6 core emotions**: `Joy`, `Embarrassment`, `Anger`, `Anxiety`, `Hurt`, or `Sadness`.
 
-### Step 3: Last.fm Tag Translation
-Based on the Emotion + Intent, the backend selects a specific genre tag to query the Last.fm API. 
-* *Example:* If the AI detects **Sadness**, and the user selects **Match**, we fetch Last.fm tracks tagged with `melancholy` or `sadcore`.
-* *Example:* If the AI detects **Sadness**, and the user selects **Shift**, we fetch tracks tagged with `sunshine`, `upbeat`, or `indie pop` to lift their mood.
+### Phase 3: The "Intent" Layer & Target Mapping
+Instead of assuming the user wants to listen to sad songs when they are sad, the engine asks for their **Intent**:
+1. **Match**: The user wants to dive deep and sit with their current feeling.
+2. **Shift**: The user wants to change their energy and transition to a better/different state.
+
+The system then maps the resulting Emotion + Intent to a precise mathematical target range of **Valence (0.0 to 1.0)** and **Energy (0.0 to 1.0)**.
+* *Example:* If the AI detects **Sadness**, and the user selects **Shift**, the system searches for tracks with `Valence > 0.6` and `Energy > 0.5` to lift their mood.
+
+### Phase 4: Fast Python-side Filtering & Temperature
+1. The server pulls all tracks by the user's specific favorite artists from the `GlobalTrackCache`.
+2. It rapidly filters out any tracks that do not mathematically fit the target Valence/Energy ranges.
+3. Finally, it applies the user's **Temperature** setting using a custom probability weight function based on the track's `Popularity`. 
+   - **Low Temperature:** Heavily biases the random selection toward mainstream, popular hits.
+   - **High Temperature (e.g. 2.0):** Completely flattens the popularity curve (`ORDER BY RANDOM()`), giving undiscovered indie tracks the exact same probability of being recommended as global mega-hits.
 
 ---
 
 ## 🔌 API Guide (For Front-End Developers)
 
-**Base URL:** `http://<SERVER_IP>:8000` *(or simply relative paths like `/recommend` if the front-end is hosted on the same server).*
+**Base URL:** `http://<SERVER_IP>:8000`
 
 ### 1. Get Music Recommendations
 **Endpoint:** `POST /recommend`
-**Description:** Analyzes diary text, applies user intent, and returns a list of songs.
+**Description:** Analyzes diary text, applies user intent, queries the global cache, and returns tracks.
 
 **Request Body (JSON):**
 ```json
 {
+  "user_id": "user123",
   "text": "오늘 하루 정말 너무 힘들었어. 상사한테 혼나고 비까지 맞아서 우울해.",
-  "intent": "shift" 
-}
-```
-*Note: `intent` must be exactly the string `"match"` or `"shift"`.*
-
-**Response (JSON):**
-```json
-{
-  "emotion": "슬픔 (Sadness)",
-  "confidence": 0.9452,
   "intent": "shift",
-  "tracks": [
-    {
-      "title": "Walking On Sunshine",
-      "artist": "Katrina & The Waves",
-      "url": "https://www.last.fm/music/Katrina+&+The+Waves/_/Walking+On+Sunshine"
-    },
-    {
-      "title": "Good Days",
-      "artist": "SZA",
-      "url": "https://www.last.fm/music/SZA/_/Good+Days"
-    }
-  ]
-}
-```
-*💡 **Front-end Tip:** This endpoint runs AI inference and makes an external Last.fm API call. It may take 1-3 seconds to respond. Please implement a **loading spinner** on the UI while waiting!*
-
-### 2. Just Analyze Emotion (No Music)
-**Endpoint:** `POST /analyze`
-**Description:** Use this if you only need the sentiment scores without fetching Last.fm data (e.g., for a statistics dashboard or mood calendar).
-
-**Request Body (JSON):**
-```json
-{
-  "text": "오늘 진짜 최고로 행복한 날이야!"
+  "temperature": 1.0
 }
 ```
 
-**Response (JSON):**
-```json
-{
-  "label": "Joy",
-  "confidence": 0.9812,
-  "all_scores": {
-    "Anger": 0.0012,
-    "Sadness": 0.0050,
-    "Anxiety": 0.0021,
-    "Hurt": 0.0010,
-    "Embarrassment": 0.0095,
-    "Joy": 0.9812
-  }
-}
-```
+### 2. User Onboarding & Auto-Expansion
+**Endpoint:** `POST /api/users/onboard`
+**Description:** Saves a user's favorite artists/genres and automatically kicks off the background cache builder. If genres are provided, it auto-expands them into top artists.
 
-### 3. Server Health Check
-**Endpoint:** `GET /health`
-**Description:** Returns the current status and which model type (Quantized vs PyTorch) the server is currently running.
+### 3. Google Takeout Upload
+**Endpoint:** `POST /api/users/upload-takeout`
+**Description:** Parses a Google Takeout JSON history file, extracts unique artists, and silently builds the track cache in the background.
+
+### 4. Database Exploration Script
+A helper script is included to let developers monitor the health of the background caching engine.
+Run `python explore_db.py` to see total users, total unique tracks globally cached, and top 5 energy/popularity tracks. Use `--interactive` to drop into a SQLAlchemy shell.
 
 ---
 
-## 🛠️ Project Structure & Local Setup (For Backend/ML Team)
+## 🛠️ Project Structure & Setup
 
-### Folder Structure
-```text
-project_root/
-│
-├── .env                    # MUST CREATE THIS: Holds LASTFM_API_KEY
-├── app.py                  # Main FastAPI backend
-├── index.html              # Vanilla JS/HTML Prototype (served at "/")
-│
-├── tokenizer/              # Unquantized Tokenizer files
-│   ├── tokenizer_config.json
-│   └── tokenizer.json (or vocab.txt)
-│
-└── models/
-    ├── fp32/               # Standard heavy PyTorch model
-    └── int8/               # Optimum ONNX Quantized model (Cloud Production)
+### Requirements
+- Python 3.10+
+- The 12GB `spotify_features.db` DuckDB file placed in the root directory.
+- A `.env` file with `LASTFM_API_KEY`.
+
+### Running Locally
+```bash
+pip install -r requirements.txt
+uvicorn app:app --host 0.0.0.0 --port 8000 --reload
 ```
-
-### How to run locally
-1. Clone the repository.
-2. Create a `.env` file in the root directory and add your Last.fm API key:
-   ```env
-   LASTFM_API_KEY=your_key_here
-   ```
-3. Install dependencies:
-   ```bash
-   pip install fastapi uvicorn pydantic transformers optimum[onnxruntime] torch httpx python-dotenv
-   ```
-4. Start the server:
-   ```bash
-   uvicorn app:app --reload
-   ```
-5. Open `http://127.0.0.1:8000` in your browser to view the test prototype UI, or `http://127.0.0.1:8000/docs` to view the interactive API Swagger documentation.
+Open `http://127.0.0.1:8000` to view the UI.

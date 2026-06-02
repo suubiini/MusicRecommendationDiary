@@ -60,6 +60,27 @@ class UserTrackCache(Base):
     popularity = Column(Integer)
     timestamp = Column(DateTime, default=datetime.datetime.utcnow)
 
+class GlobalTrackCache(Base):
+    __tablename__ = "global_track_cache"
+    
+    id = Column(Integer, primary_key=True, index=True, autoincrement=True)
+    track_id = Column(String, unique=True, index=True)
+    track_title = Column(String)
+    track_artist = Column(String, index=True)
+    valence = Column(Float)
+    energy = Column(Float)
+    danceability = Column(Float)
+    liveness = Column(Float)
+    popularity = Column(Integer)
+    timestamp = Column(DateTime, default=datetime.datetime.utcnow)
+
+class ArtistTrackCache(Base):
+    __tablename__ = "artist_track_cache"
+    
+    id = Column(Integer, primary_key=True, index=True, autoincrement=True)
+    artist_name_lower = Column(String, index=True)
+    track_id = Column(String, index=True)
+
 Base.metadata.create_all(bind=engine)
 
 def get_db():
