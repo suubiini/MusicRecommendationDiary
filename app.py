@@ -73,6 +73,13 @@ class DiaryRequest(BaseModel):
     user_id: str
     text: str
     intent: str  # "match" or "shift"
+    temperature: float = 0.5  # default 0.5
+'''
+temperature = 1.0: Makes the selection completely random (uniform distribution), treating low and high popularity songs equally.
+temperature > 1.0: Actively favors low popularity songs. (e.g., 1.5 or 2.0 will give a massive boost to underground/hidden gems).
+temperature < 1.0: Favors high popularity songs (what it was doing previously).
+Expanded Candidate Pools: When temperature > 0.5, the engine now pulls a much larger pool of candidates (up to 200 instead of 50) before sampling, giving you a wider variety of songs each time.
+'''
 
 class Track(BaseModel):
     title: str
@@ -677,6 +684,31 @@ async def build_user_track_cache(user_id: str, fav_artists: list[str], db: Sessi
 # ============================================================
 # Recommendation Endpoint
 # ============================================================
+def calculate_weight(popularity, temperature):
+    popularity = popularity or 0
+    if temperature <= 1.0:
+        # 0.0 -> favors high pop heavily. 1.0 -> uniform
+        return (popularity + 1) ** (2 * (1.0 - temperature))
+    else:
+        # > 1.0 -> favors low pop heavily
+        return 1.0 / ((popularity + 1) ** (2 * (temperature - 1.0)))
+
+def weighted_sample(population, weights, k):
+    if not population: return []
+    k = min(k, len(population))
+    result = []
+    pop = list(population)
+    w = list(weights)
+    for _ in range(k):
+        if sum(w) <= 0:
+            idx = random.choice(range(len(pop)))
+        else:
+            idx = random.choices(range(len(pop)), weights=w, k=1)[0]
+        result.append(pop[idx])
+        pop.pop(idx)
+        w.pop(idx)
+    return result
+
 @app.post("/recommend", response_model=RecommendationResponse)
 async def recommend_music(request: DiaryRequest, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
     if not request.text.strip():
@@ -786,14 +818,18 @@ async def recommend_music(request: DiaryRequest, db: Session = Depends(get_db), 
 
                 print(f"[RECOMMEND] After relaxing filter: {len(filtered)} tracks")
 
-            # Pick 5 random from filtered (weighted by popularity)
+            # Pick 5 random from filtered (weighted by popularity and temperature)
             if filtered:
-                # Sort by popularity, take top 10, then pick 5 random
+                # We consider more candidates for randomness
                 filtered.sort(key=lambda t: -(t.popularity or 0))
-                top_candidates = filtered[:min(15, len(filtered))]
-                chosen = random.sample(top_candidates, min(5, len(top_candidates)))
+                # Instead of top 15, let's take a larger pool (e.g. up to 100) if temperature is high
+                pool_size = min(100, len(filtered)) if request.temperature > 0.5 else min(20, len(filtered))
+                top_candidates = filtered[:pool_size]
+                
+                weights = [calculate_weight(t.popularity, request.temperature) for t in top_candidates]
+                chosen = weighted_sample(top_candidates, weights, 5)
 
-                print(f"\n[RECOMMEND] Final selected tracks from user cache:")
+                print(f"\n[RECOMMEND] Final selected tracks from user cache (temp={request.temperature}):")
                 for t in chosen:
                     print(f"  - {t.track_artist} - {t.track_title} (valence={t.valence:.2f}, energy={t.energy:.2f}, pop={t.popularity})")
                     tracks.append(Track(
@@ -816,8 +852,13 @@ async def recommend_music(request: DiaryRequest, db: Session = Depends(get_db), 
             
             if has_popularity:
                 select_cols = "id, name, popularity, valence, energy"
-                pop_filter_high = "AND popularity > 30"
-                pop_filter_mid = "AND popularity > 10"
+                # If temperature > 1.0, we actually want to allow low popularity, so we remove the > 30 filter
+                if request.temperature > 1.0:
+                    pop_filter_high = ""
+                    pop_filter_mid = ""
+                else:
+                    pop_filter_high = "AND popularity > 30"
+                    pop_filter_mid = "AND popularity > 10"
                 pop_filter_none = ""
                 order_by = "ORDER BY popularity DESC"
             else:
@@ -827,6 +868,9 @@ async def recommend_music(request: DiaryRequest, db: Session = Depends(get_db), 
                 pop_filter_none = ""
                 order_by = ""
 
+            # Fetch a larger pool for better sampling
+            limit_count = 200 if request.temperature > 0.5 else 50
+
             # First try exact filter with high popularity
             query = f"""
                 SELECT {select_cols}
@@ -835,7 +879,7 @@ async def recommend_music(request: DiaryRequest, db: Session = Depends(get_db), 
                   AND energy BETWEEN {min_e} AND {max_e}
                   {pop_filter_high}
                 {order_by}
-                LIMIT 50
+                LIMIT {limit_count}
             """
             print(f"[RECOMMEND] Running DuckDB query (has_popularity={has_popularity})...")
             result = con.execute(query).fetchall()
@@ -849,7 +893,7 @@ async def recommend_music(request: DiaryRequest, db: Session = Depends(get_db), 
                       AND energy BETWEEN {min_e} AND {max_e}
                       {pop_filter_mid}
                     {order_by}
-                    LIMIT 50
+                    LIMIT {limit_count}
                 """
                 print(f"[RECOMMEND] Too few results, retrying with popularity > 10...")
                 result = con.execute(query2).fetchall()
@@ -862,16 +906,21 @@ async def recommend_music(request: DiaryRequest, db: Session = Depends(get_db), 
                     WHERE valence BETWEEN {min_v} AND {max_v}
                       AND energy BETWEEN {min_e} AND {max_e}
                     {order_by}
-                    LIMIT 50
+                    LIMIT {limit_count}
                 """
                 print(f"[RECOMMEND] Still too few, trying with any popularity...")
                 result = con.execute(query3).fetchall()
                 print(f"[RECOMMEND] DuckDB returned {len(result)} tracks")
 
-            # Pick 5 random from top results
+            # Pick 5 based on temperature
             if result:
-                chosen = random.sample(result, min(5, len(result)))
-                print(f"\n[RECOMMEND] Final selected tracks from global dataset:")
+                if has_popularity:
+                    weights = [calculate_weight(row[2], request.temperature) for row in result]
+                    chosen = weighted_sample(result, weights, min(5, len(result)))
+                else:
+                    chosen = random.sample(result, min(5, len(result)))
+
+                print(f"\n[RECOMMEND] Final selected tracks from global dataset (temp={request.temperature}):")
                 for row in chosen:
                     if has_popularity:
                         print(f"  - {row[1]} (valence={row[3]:.2f}, energy={row[4]:.2f}, pop={row[2]})")
