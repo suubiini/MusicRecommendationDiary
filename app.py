@@ -486,15 +486,15 @@ async def build_user_track_cache(user_id: str, fav_artists: list[str], db: Sessi
         for artist_name in fav_artists:
             print(f"\n  [SPOTIFY] Searching tracks for artist: '{artist_name}'")
             
-            # First find the artist ID
             try:
+                # Step A: Find the artist ID
                 artist_search = await client.get(
                     "https://api.spotify.com/v1/search",
                     params={"q": artist_name, "type": "artist", "limit": 1},
                     headers=headers
                 )
                 if artist_search.status_code != 200:
-                    print(f"    [SPOTIFY] Artist search failed: {artist_search.status_code}")
+                    print(f"    [SPOTIFY] Artist search failed: {artist_search.status_code} - {artist_search.text[:200]}")
                     continue
                     
                 artist_items = artist_search.json().get("artists", {}).get("items", [])
@@ -506,38 +506,32 @@ async def build_user_track_cache(user_id: str, fav_artists: list[str], db: Sessi
                 actual_name = artist_items[0]["name"]
                 print(f"    [SPOTIFY] Found artist: '{actual_name}' (ID: {artist_id})")
                 
-                # Get the artist's albums
-                albums_url = f"https://api.spotify.com/v1/artists/{artist_id}/albums"
-                album_res = await client.get(
-                    albums_url,
-                    params={"include_groups": "album,single", "limit": 20},
-                    headers=headers
-                )
-                if album_res.status_code != 200:
-                    print(f"    [SPOTIFY] Album fetch failed: {album_res.status_code}")
-                    continue
-                    
-                albums = album_res.json().get("items", [])
-                print(f"    [SPOTIFY] Found {len(albums)} albums/singles")
-                
-                # Get tracks from each album
-                for album in albums:
-                    album_id = album["id"]
-                    tracks_url = f"https://api.spotify.com/v1/albums/{album_id}/tracks"
-                    tracks_res = await client.get(
-                        tracks_url,
-                        params={"limit": 50},
+                # Step B: Search for tracks by this artist (paginated, max 50 tracks due to API limits)
+                for offset in range(0, 50, 10):
+                    search_res = await client.get(
+                        "https://api.spotify.com/v1/search",
+                        params={"q": actual_name, "type": "track", "limit": 10, "offset": offset, "market": "US"},
                         headers=headers
                     )
-                    if tracks_res.status_code == 200:
-                        album_tracks = tracks_res.json().get("items", [])
-                        for t in album_tracks:
-                            track_artist = t["artists"][0]["name"] if t.get("artists") else actual_name
-                            all_tracks[t["id"]] = {
-                                "title": t["name"],
-                                "artist": track_artist
-                            }
-                    await asyncio.sleep(0.05)  # rate limit
+                    if search_res.status_code == 200:
+                        items = search_res.json().get("tracks", {}).get("items", [])
+                        if not items:
+                            break
+                        added = 0
+                        for t in items:
+                            # Only keep tracks where the artist is actually in the track's artist list
+                            t_artists = [a["name"].lower() for a in t.get("artists", [])]
+                            if actual_name.lower() in t_artists or artist_name.lower() in t_artists:
+                                track_artist = t["artists"][0]["name"] if t.get("artists") else actual_name
+                                all_tracks[t["id"]] = {"title": t["name"], "artist": track_artist}
+                                added += 1
+                        print(f"    [SPOTIFY] Search page offset={offset}: {len(items)} results, {added} matched artist")
+                        if len(items) < 10:
+                            break
+                    else:
+                        print(f"    [SPOTIFY] Search failed at offset={offset}: {search_res.status_code} - {search_res.text[:200]}")
+                        break
+                    await asyncio.sleep(0.05)
                 
                 print(f"    [SPOTIFY] Total tracks collected so far: {len(all_tracks)}")
                 
@@ -597,6 +591,17 @@ async def build_user_track_cache(user_id: str, fav_artists: list[str], db: Sessi
     
     try:
         con = duckdb.connect(db_path, read_only=True)
+        
+        # Detect which columns exist
+        cols_df = con.execute("DESCRIBE tracks").fetchall()
+        col_names = [c[0] for c in cols_df]
+        has_popularity = "popularity" in col_names
+        print(f"  [DUCKDB] Available columns: {col_names}")
+        
+        select_cols = "id, name, valence, energy, danceability, liveness"
+        if has_popularity:
+            select_cols = "id, name, popularity, valence, energy, danceability, liveness"
+        
         track_id_list = list(all_tracks.keys())
         
         # Query in batches of 500
@@ -604,22 +609,34 @@ async def build_user_track_cache(user_id: str, fav_artists: list[str], db: Sessi
             batch = track_id_list[i:i+500]
             id_list_str = ",".join([f"'{tid}'" for tid in batch])
             query = f"""
-                SELECT id, name, popularity, valence, energy, danceability, liveness
+                SELECT {select_cols}
                 FROM tracks
                 WHERE id IN ({id_list_str})
             """
             result = con.execute(query).fetchall()
             for row in result:
-                tracks_with_features.append({
-                    "track_id": row[0],
-                    "title": row[1] or all_tracks.get(row[0], {}).get("title", "Unknown"),
-                    "artist": all_tracks.get(row[0], {}).get("artist", "Unknown"),
-                    "popularity": row[2] or 0,
-                    "valence": row[3],
-                    "energy": row[4],
-                    "danceability": row[5],
-                    "liveness": row[6]
-                })
+                if has_popularity:
+                    tracks_with_features.append({
+                        "track_id": row[0],
+                        "title": row[1] or all_tracks.get(row[0], {}).get("title", "Unknown"),
+                        "artist": all_tracks.get(row[0], {}).get("artist", "Unknown"),
+                        "popularity": row[2] or 0,
+                        "valence": row[3],
+                        "energy": row[4],
+                        "danceability": row[5],
+                        "liveness": row[6]
+                    })
+                else:
+                    tracks_with_features.append({
+                        "track_id": row[0],
+                        "title": row[1] or all_tracks.get(row[0], {}).get("title", "Unknown"),
+                        "artist": all_tracks.get(row[0], {}).get("artist", "Unknown"),
+                        "popularity": 0,
+                        "valence": row[2],
+                        "energy": row[3],
+                        "danceability": row[4],
+                        "liveness": row[5]
+                    })
         
         con.close()
         print(f"  [DUCKDB] Found audio features for {len(tracks_with_features)} out of {len(all_tracks)} tracks")
@@ -776,30 +793,47 @@ async def recommend_music(request: DiaryRequest, db: Session = Depends(get_db), 
         db_path = "spotify_features.db"
         try:
             con = duckdb.connect(db_path, read_only=True)
+            
+            # Detect which columns exist
+            cols_df = con.execute("DESCRIBE tracks").fetchall()
+            col_names = [c[0] for c in cols_df]
+            has_popularity = "popularity" in col_names
+            
+            if has_popularity:
+                select_cols = "id, name, popularity, valence, energy"
+                pop_filter_high = "AND popularity > 30"
+                pop_filter_mid = "AND popularity > 10"
+                pop_filter_none = ""
+                order_by = "ORDER BY popularity DESC"
+            else:
+                select_cols = "id, name, valence, energy"
+                pop_filter_high = ""
+                pop_filter_mid = ""
+                pop_filter_none = ""
+                order_by = ""
 
             # First try exact filter with high popularity
             query = f"""
-                SELECT id, name, popularity, valence, energy
+                SELECT {select_cols}
                 FROM tracks
                 WHERE valence BETWEEN {min_v} AND {max_v}
                   AND energy BETWEEN {min_e} AND {max_e}
-                  AND popularity > 30
-                ORDER BY popularity DESC
+                  {pop_filter_high}
+                {order_by}
                 LIMIT 50
             """
-            print(f"[RECOMMEND] Running DuckDB query (popularity > 30)...")
+            print(f"[RECOMMEND] Running DuckDB query (has_popularity={has_popularity})...")
             result = con.execute(query).fetchall()
             print(f"[RECOMMEND] DuckDB returned {len(result)} tracks")
 
-            if len(result) < 5:
-                # Relax popularity filter
+            if len(result) < 5 and has_popularity:
                 query2 = f"""
-                    SELECT id, name, popularity, valence, energy
+                    SELECT {select_cols}
                     FROM tracks
                     WHERE valence BETWEEN {min_v} AND {max_v}
                       AND energy BETWEEN {min_e} AND {max_e}
-                      AND popularity > 10
-                    ORDER BY popularity DESC
+                      {pop_filter_mid}
+                    {order_by}
                     LIMIT 50
                 """
                 print(f"[RECOMMEND] Too few results, retrying with popularity > 10...")
@@ -807,13 +841,12 @@ async def recommend_music(request: DiaryRequest, db: Session = Depends(get_db), 
                 print(f"[RECOMMEND] DuckDB returned {len(result)} tracks")
 
             if len(result) < 5:
-                # Last resort: any popularity
                 query3 = f"""
-                    SELECT id, name, popularity, valence, energy
+                    SELECT {select_cols}
                     FROM tracks
                     WHERE valence BETWEEN {min_v} AND {max_v}
                       AND energy BETWEEN {min_e} AND {max_e}
-                    ORDER BY popularity DESC
+                    {order_by}
                     LIMIT 50
                 """
                 print(f"[RECOMMEND] Still too few, trying with any popularity...")
@@ -825,7 +858,10 @@ async def recommend_music(request: DiaryRequest, db: Session = Depends(get_db), 
                 chosen = random.sample(result, min(5, len(result)))
                 print(f"\n[RECOMMEND] Final selected tracks from global dataset:")
                 for row in chosen:
-                    print(f"  - {row[1]} (valence={row[3]:.2f}, energy={row[4]:.2f}, pop={row[2]})")
+                    if has_popularity:
+                        print(f"  - {row[1]} (valence={row[3]:.2f}, energy={row[4]:.2f}, pop={row[2]})")
+                    else:
+                        print(f"  - {row[1]} (valence={row[2]:.2f}, energy={row[3]:.2f})")
                     tracks.append(Track(
                         title=row[1],
                         artist="Spotify Track",
