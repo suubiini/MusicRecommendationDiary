@@ -2,5 +2,6 @@
 .env
 .git
 .idea
-app_database.db
 __pycache__
+/data
+*.db
