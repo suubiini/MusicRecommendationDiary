@@ -1195,6 +1195,33 @@ async def analyze_sentiment(request: TextRequest):
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
+@app.get("/api/users/history/stats")
+def get_history_stats(user_id: str, db: Session = Depends(get_db)):
+    history = db.query(ListeningHistory).filter(
+        ListeningHistory.user_id == user_id,
+        ListeningHistory.action == "diary"
+    ).all()
+    counts = {}
+    for h in history:
+        counts[h.emotion_state] = counts.get(h.emotion_state, 0) + 1
+    return {"emotion_counts": counts}
+
+@app.get("/api/users/favorites")
+def get_favorites(user_id: str, db: Session = Depends(get_db)):
+    favorites = db.query(ListeningHistory).filter(
+        ListeningHistory.user_id == user_id,
+        ListeningHistory.action == "liked"
+    ).order_by(ListeningHistory.timestamp.desc()).all()
+    track_list = [
+        {
+            "title": f.track_title,
+            "artist": f.track_artist,
+            "url": f.track_url,
+            "emotion": f.emotion_state
+        }
+        for f in favorites if f.track_title
+    ]
+    return {"favorites": track_list}
 
 @app.get("/health")
 def read_root():
