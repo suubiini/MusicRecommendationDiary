@@ -5,4 +5,5 @@
 __pycache__
 /data
 *.dbmodels/
-models/ 
+spotify_features.db
+app_database.db
