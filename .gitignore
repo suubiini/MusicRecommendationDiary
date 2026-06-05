@@ -4,6 +4,7 @@
 .idea
 __pycache__
 /data
-*.dbmodels/
+*.db
+models/
 spotify_features.db
 app_database.db
